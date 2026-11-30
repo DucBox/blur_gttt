@@ -49,7 +49,7 @@ Mỗi mức là một **dải** giá trị; khi sinh dữ liệu, giá trị đ�
 | gaussian (sigma) | L1: 0,135–0,22% | L2: 0,25–0,33% · L3: 0,35–0,44% |
 | zoom (hệ số) | L1: 1,011–1,017 | L2: 1,032–1,038 · L3: 1,046–1,054 |
 | lowres (bề rộng thẻ, JPEG) | L1: 340→300 px, q 87→83 | L2: 260→215 px, q 72→63 · L3: 190→170 px, q 58→52 |
-| lowlight (độ dài, nhiễu) | L1: 0,36–0,44%, σ 4,5–5,5 | L3: 0,99–1,21%, σ 10–12 |
+| lowlight (độ dài, nhiễu) | L1: 0,36–0,44%, σ 4,5–5,5 | L2: 0,99–1,10%, σ 10–11 · L3: 1,10–1,21%, σ 11–12 |
 | Blur vùng (bán kính tối đa) | L1-: 0,36–0,44% · L1: 0,54–0,59% | L2: 0,90–1,10% · L3: 1,35–1,65% |
 
 Sửa ở `CARD_LEVELS` và `FOCUS_LEVELS` trong `blur_augment.py`. Nhãn OK / NOK theo tên mức: `L1-`, `L1` là OK, còn lại là NOK (`level_label`).
@@ -101,35 +101,77 @@ python tools/blur/blur_augment.py --src-dir data/sharp_src --ocr-root data/expor
 python tools/blur/blur_build_dataset.py --in-dir <thư mục ảnh nét> --ocr-root data/export_4788/ocr --out-dir data/blur_train
 ```
 
-Thêm `--dry-run` để chỉ in kế hoạch chia, không ghi ảnh.
+**Quy tắc:** mỗi ảnh đầu vào chỉ dùng **đúng 1 lần**, rơi vào một trong bốn nhóm (tỷ lệ trên toàn bộ dữ liệu, `BUILD_SHARES`):
 
-**Quy tắc:** mỗi ảnh đầu vào chỉ dùng **đúng 1 lần**, theo một trong ba vai:
+| Nhóm | Tỷ lệ mặc định | 10k ảnh | Nhãn |
+|---|---|---|---|
+| `orig`: giữ nguyên | 25% | 2.500 | OK |
+| `L1`: augment 1 lần trong dải OK (L1-, L1) | 25% | 2.500 | OK |
+| `L2`: augment 1 lần trong dải L2 | 30% | 3.000 | NOK |
+| `L3`: augment 1 lần trong dải L3 | 20% | 2.000 | NOK |
 
-| Vai | Tỷ lệ mặc định | Nhãn |
-|---|---|---|
-| `orig`: giữ nguyên | 22,5% | OK |
-| `aug_ok`: augment 1 lần trong dải OK | 22,5% | OK |
-| `aug_nok`: augment 1 lần trong dải NOK (L2 60%, L3 40%) | 55% | NOK |
+L3 để ít hơn L2 vì ảnh rất mờ, model dễ nhận ra; phần lớn NOK là L2, sát ranh giới OK/NOK. Việc chia làm riêng và đúng số lượng cho từng loại thẻ. Ảnh gốc cũng được lưu lại qua cùng bộ nén JPEG như ảnh augment, để model không dựa vào việc ảnh có bị nén lại hay không mà đoán nhãn.
 
-Việc chia làm riêng cho từng loại thẻ để loại nào cũng cùng tỷ lệ. Ảnh gốc cũng được lưu lại qua cùng bộ nén JPEG như ảnh augment, để model không dựa vào việc ảnh có bị nén lại hay không mà đoán nhãn.
-
-**Tỷ lệ nguyên nhân** trong phần augment (`BUILD_MIX`), giống nhau cho OK và NOK:
+**Tỷ lệ nguyên nhân** (`BUILD_MIX`), áp dụng riêng cho phần L1 và cho phần L2 + L3, nên loại mờ không gợi ý nhãn:
 
 | defocus | Blur vùng | gaussian | motion | shake | lowlight | lowres | zoom |
 |---|---|---|---|---|---|---|---|
-| 40% | 15% | 10% | 8% | 8% | 8% | 6% | 5% |
+| 35% | 15,7% | 10,7% | 8,7% | 8,7% | 8,7% | 6,7% | 5,7% |
 
-Tỷ lệ này dựa trên 65 ảnh mờ thật trong `tap_anh_do_net` (53 hơi mờ, 12 rất mờ), phân loại bằng mắt: khoảng 60% mờ đều do lấy nét, 10% lấy nét sai vùng, 10% chuyển động, 12% thiếu sáng, 5% độ phân giải thấp. Motion và zoom được để cao hơn một chút cho model gặp đủ loại.
+Tỷ lệ này dựa trên 65 ảnh mờ thật trong `tap_anh_do_net` (53 hơi mờ, 12 rất mờ), phân loại bằng mắt: khoảng 60% mờ đều do lấy nét, 10% lấy nét sai vùng, 10% chuyển động, 12% thiếu sáng, 5% độ phân giải thấp. Defocus được hạ xuống 35% và phần 5% dư chia đều cho 7 loại còn lại, để model gặp đủ loại.
 
-Tham số:
+Ví dụ phân bố 10k ảnh với cấu hình mặc định (`--dry-run` in đúng bảng này):
+
+| Loại mờ | L1 | L2 | L3 |
+|---|---|---|---|
+| defocus | 876 | 1.058 | 694 |
+| Blur vùng | 392 | 481 | 303 |
+| gaussian | 268 | 317 | 219 |
+| motion | 220 | 272 | 164 |
+| shake | 216 | 259 | 177 |
+| lowlight | 216 | 248 | 188 |
+| lowres | 168 | 199 | 137 |
+| zoom | 144 | 166 | 118 |
+
+### Cấu hình
+
+Giá trị mặc định nằm ở đầu `blur_augment.py`. Không cần sửa code; ghi đè bằng:
+
+| Tham số | Ý nghĩa |
+|---|---|
+| `--shares orig=0.25,L1=0.25,L2=0.30,L3=0.20` | Tỷ lệ 4 nhóm (tự chuẩn hoá về tổng 1) |
+| `--mix defocus=0.4,focus=0.15,...` | Tỷ lệ nguyên nhân; loại nào không ghi hoặc bằng 0 thì bỏ |
+| `--config my.json` | File JSON ghi đè bất kỳ phần nào: `shares`, `mix`, `card_levels`, `focus_levels`, `focus` |
+| `--print-config` | In cấu hình đang dùng ra dạng JSON (dùng làm mẫu) |
+
+`--shares` và `--mix` được áp dụng sau `--config`. Cấu hình thực tế của mỗi lần chạy được lưu ở `<out-dir>/config.json`.
+
+Ví dụ:
+
+```
+python tools/blur/blur_build_dataset.py --print-config > my.json        # lấy mẫu, sửa rồi dùng lại
+python tools/blur/blur_build_dataset.py --in-dir ... --ocr-root ... --out-dir ... --config my.json
+python tools/blur/blur_build_dataset.py --in-dir ... --dry-run --shares orig=0.25,L1=0.25,L2=0.32,L3=0.18
+```
+
+File JSON chỉ cần ghi phần muốn đổi, ví dụ đổi dải motion và độ rộng dải nét của Blur vùng:
+
+```json
+{
+  "card_levels": {"motion": {"L1": {"len": [0.005, 0.0072]}, "L2": {"len": [0.009, 0.0143]}, "L3": {"len": [0.018, 0.022]}}},
+  "focus": {"band": [0.05, 0.2]}
+}
+```
+
+Một loại mờ khai trong `card_levels` sẽ dùng đúng các mức được ghi, nên phải ghi đủ L1, L2, L3. `blur_augment.py` cũng nhận `--config` và `--print-config`, nên trang review dùng được cùng file cấu hình.
+
+Tham số khác:
 
 | Tham số | Mặc định | Ý nghĩa |
 |---|---|---|
-| `--nok-share` | 0,55 | Tỷ lệ ảnh thành NOK |
-| `--aug-ok-share` | 0,5 | Trong phần OK, tỷ lệ ảnh được augment (còn lại giữ gốc) |
-| `--nok-l3-share` | 0,4 | Trong phần NOK, tỷ lệ lấy từ L3 (còn lại L2) |
 | `--workers` | số CPU − 1 | Số tiến trình song song |
 | `--seed` | 0 | Cùng seed thì cùng kết quả |
+| `--dry-run` | | Chỉ in kế hoạch chia, không ghi ảnh |
 
 Đầu ra:
 
@@ -137,6 +179,7 @@ Tham số:
 data/blur_train/OK/<DOCUMENT>/<tên ảnh>.jpg
 data/blur_train/NOK/<DOCUMENT>/<tên ảnh>.jpg
 data/blur_train/manifest.csv
+data/blur_train/config.json
 ```
 
-`manifest.csv` có các cột: `source, document, geometry` (`ocr` hoặc `whole_image`), `card_width_px, label, role, blur, level, band, t` (vị trí trong dải, 0 = nhẹ nhất, 1 = nặng nhất), `params` (tham số pixel thực), `output, error`. Ảnh lỗi không dừng cả lần chạy; lý do nằm ở cột `error`.
+`manifest.csv` có các cột: `source, document, geometry` (`ocr` hoặc `whole_image`), `card_width_px, label, role` (`orig`, `L1`, `L2`, `L3`), `blur, level, band, t` (vị trí trong dải, 0 = nhẹ nhất, 1 = nặng nhất), `params` (tham số pixel thực), `output, error`. Ảnh lỗi không dừng cả lần chạy; lý do nằm ở cột `error`.

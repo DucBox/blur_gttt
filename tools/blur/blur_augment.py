@@ -63,7 +63,8 @@ CARD_LEVELS = {
     "lowres": [("L1", {"width": (340, 300), "jpeg_q": (87, 83)}), ("L2", {"width": (260, 215), "jpeg_q": (72, 63)}),
                ("L3", {"width": (190, 170), "jpeg_q": (58, 52)})],
     "lowlight": [("L1", {"len": (0.0036, 0.0044), "noise": (4.5, 5.5)}),
-                 ("L3", {"len": (0.0099, 0.0121), "noise": (10.0, 12.0)})],
+                 ("L2", {"len": (0.0099, 0.0110), "noise": (10.0, 11.0)}),     # the old L3 band cut in two
+                 ("L3", {"len": (0.0110, 0.0121), "noise": (11.0, 12.0)})],
 }
 # Wrong focus point: L1-, L1 = OK, L2, L3 = NOK.
 FOCUS_LEVELS = [("L1-", {"r": (0.0036, 0.0044)}), ("L1", {"r": (0.0054, 0.0059)}),
@@ -74,13 +75,18 @@ def level_label(level):
     return "OK" if level in ("L1-", "L1") else "NOK"
 
 
+def level_class(level):
+    """Dataset bucket of a level: L1 (every OK level), L2 or L3."""
+    return "L1" if level_label(level) == "OK" else ("L3" if level == "L3" else "L2")
+
+
 # Dataset build (blur_build_dataset.py): share of each blur cause among the augmented images, the same for OK and NOK so the
 # cause never predicts the label. Grounded in 65 real blurry cards from production (tap_anh_do_net: 53 slightly,
 # 12 very blurry), classified by eye: ~60% uniform defocus, ~10% defocus varying across the card (wrong focus point),
 # ~10% motion / tremor (3 of the 12 very blurry), ~12% dim light (grain + noise-reduction smear), ~5% low resolution.
 # Motion and zoom are kept above what was seen so the model still meets them.
-BUILD_MIX = {"defocus": 0.40, "focus": 0.15, "gaussian": 0.10, "motion": 0.08, "shake": 0.08,
-             "lowlight": 0.08, "lowres": 0.06, "zoom": 0.05}
+BUILD_MIX = {"defocus": 0.35, "focus": 0.157, "gaussian": 0.107, "motion": 0.087, "shake": 0.087,
+             "lowlight": 0.087, "lowres": 0.067, "zoom": 0.057}   # defocus 40 -> 35, the 5 spread evenly
 # Wrong focus on a tilted card. The card is a plane, so points at equal depth lie on a LINE: the sharp zone is a
 # band through the focus point, and defocus grows with the distance from that band along the tilt direction.
 # Every image draws its own configuration (nothing fixed):
@@ -91,6 +97,82 @@ FOCUS_TILT_SPREAD = 60         # edge points: tilt direction = towards the centr
 FOCUS_BAND = (0.05, 0.25)      # width of the sharp band, share of the largest distance on the card
 FOCUS_GAMMA = (0.7, 1.5)       # blur ramp: < 1 rises quickly next to the band, > 1 stays sharp longer then rises
 LEVEL_ORDER = ["L1-", "L1", "L1+", "L2-", "L2", "L2+", "L3"]
+
+# Dataset build: share of the WHOLE set per bucket (orig = sharp image kept as is). L3 is kept small: it is so
+# blurry that it teaches little; the weight goes to L2, next to the OK / NOK border.
+BUILD_SHARES = {"orig": 0.25, "L1": 0.25, "L2": 0.30, "L3": 0.20}
+
+
+# ---------------------------------------------------------------- config (JSON file / command line)
+
+FOCUS_KEYS = {"edge_share": "FOCUS_EDGE_SHARE", "edge_in": "FOCUS_EDGE_IN", "min_off": "FOCUS_MIN_OFF",
+              "tilt_spread": "FOCUS_TILT_SPREAD", "band": "FOCUS_BAND", "gamma": "FOCUS_GAMMA"}
+
+
+def current_config():
+    """Everything tunable, as plain JSON (also the template printed by --print-config)."""
+    def lv(levels):
+        return {lb: {k: list(v) for k, v in b.items()} for lb, b in levels}
+    return {"card_levels": {k: lv(v) for k, v in CARD_LEVELS.items()},
+            "focus_levels": lv(FOCUS_LEVELS),
+            "mix": dict(BUILD_MIX),
+            "shares": dict(BUILD_SHARES),
+            "focus": {k: (list(globals()[g]) if isinstance(globals()[g], tuple) else globals()[g])
+                      for k, g in FOCUS_KEYS.items()}}
+
+
+def dump_config(cfg=None):
+    """JSON text with every [lo, hi] band on one line."""
+    import re
+    text = json.dumps(cfg or current_config(), indent=2, ensure_ascii=False)
+    return re.sub(r"\[\s+([^\[\]{}]+?)\s+\]", lambda m: "[" + ", ".join(x.strip() for x in m.group(1).split(",")) + "]",
+                  text)
+
+
+def apply_config(cfg):
+    """Override the defaults IN PLACE (so modules that imported the names see the change). Any subset of the keys
+    of current_config() may be given; a blur type listed under card_levels gets exactly the levels given."""
+    def lv(d):
+        return [(lb, {k: tuple(v) for k, v in b.items()}) for lb, b in d.items()]
+    for kind, levels in (cfg.get("card_levels") or {}).items():
+        CARD_LEVELS[kind] = lv(levels)
+    if cfg.get("focus_levels"):
+        FOCUS_LEVELS[:] = lv(cfg["focus_levels"])
+    if cfg.get("mix"):
+        unknown = set(cfg["mix"]) - set(CARD_LEVELS) - {"focus"}
+        if unknown:
+            raise ValueError("mix: unknown blur type(s) %s" % sorted(unknown))
+        BUILD_MIX.clear()
+        BUILD_MIX.update({k: float(v) for k, v in cfg["mix"].items() if float(v) > 0})
+    if cfg.get("shares"):
+        unknown = set(cfg["shares"]) - {"orig", "L1", "L2", "L3"}
+        if unknown:
+            raise ValueError("shares: unknown bucket(s) %s (use orig, L1, L2, L3)" % sorted(unknown))
+        BUILD_SHARES.clear()
+        BUILD_SHARES.update({k: float(v) for k, v in cfg["shares"].items()})
+    for k, v in (cfg.get("focus") or {}).items():
+        if k not in FOCUS_KEYS:
+            raise ValueError("focus: unknown key %s (use %s)" % (k, ", ".join(FOCUS_KEYS)))
+        globals()[FOCUS_KEYS[k]] = tuple(v) if isinstance(v, list) else v
+
+
+def parse_pairs(text):
+    """'defocus=0.4,focus=0.15' -> {'defocus': 0.4, 'focus': 0.15}"""
+    out = {}
+    for part in filter(None, (p.strip() for p in text.split(","))):
+        k, _, v = part.partition("=")
+        out[k.strip()] = float(v)
+    return out
+
+
+def load_config(path=None, mix=None, shares=None):
+    """--config file first, then --mix / --shares on top."""
+    if path:
+        apply_config(json.loads(Path(path).read_text(encoding="utf-8")))
+    if mix:
+        apply_config({"mix": parse_pairs(mix)})
+    if shares:
+        apply_config({"shares": parse_pairs(shares)})
 
 
 # ---------------------------------------------------------------- geometry
@@ -318,9 +400,9 @@ def safe(label):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--src-dir", required=True, type=Path)
-    ap.add_argument("--ocr-root", required=True, type=Path)
-    ap.add_argument("--out-dir", required=True, type=Path)
+    ap.add_argument("--src-dir", type=Path)
+    ap.add_argument("--ocr-root", type=Path)
+    ap.add_argument("--out-dir", type=Path)
     ap.add_argument("--per-type", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--modes", default="card,focus", help="comma list of card, focus (default both)")
@@ -329,7 +411,16 @@ def main():
     ap.add_argument("--only", help="comma list of name parts: only these source images")
     ap.add_argument("--samples", type=int, default=0,
                     help="random draws per band; 0 (default) renders the two ends of every band instead")
+    ap.add_argument("--config", type=Path, help="JSON file overriding levels / focus settings (see --print-config)")
+    ap.add_argument("--print-config", action="store_true", help="print the current config as JSON and exit")
     a = ap.parse_args()
+    load_config(a.config)
+    if a.print_config:
+        print(dump_config())
+        return
+    for k in ("src_dir", "ocr_root", "out_dir"):
+        if getattr(a, k) is None:
+            ap.error("--%s is required" % k.replace("_", "-"))
     modes = set(a.modes.split(","))
 
     def positions():

@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Build the OK / NOK blur training set from a folder of sharp ID-card images.
 
-Every input image is used exactly once, as one of
-    orig     kept as is                                   -> OK
-    aug_ok   ONE augmentation drawn inside an OK band     -> OK
-    aug_nok  ONE augmentation drawn inside a NOK band     -> NOK
-The split is done per document type (CC / CCCD x front / back) so every type gets the same ratio:
-    --nok-share 0.55     share of the images that become NOK            (default: OK 45 : NOK 55)
-    --aug-ok-share 0.5   share of the OK images that are augmented      (default: 22.5% orig + 22.5% aug OK)
-    --nok-l3-share 0.4   share of the NOK images drawn from L3          (rest from L2, next to the OK/NOK border)
-The blur cause of an augmented image follows BUILD_MIX in blur_augment.py (same mix for OK and NOK, so the cause
-never predicts the label): defocus 40, wrong focus point 15, gaussian 10, motion 8, shake 8, low light 8,
-low resolution 6, zoom 5 (%). Bands, OK/NOK split and kernels are the ones of blur_augment.py.
+Every input image is used exactly once, in one bucket (share of the whole set, BUILD_SHARES):
+    orig   kept as is                                     -> OK    25 %
+    L1     ONE augmentation inside an OK band (L1-, L1)   -> OK    25 %
+    L2     ONE augmentation inside an L2 band             -> NOK   30 %
+    L3     ONE augmentation inside an L3 band             -> NOK   20 %  (very blurry = easy, kept smaller)
+The split is exact per document type (CC / CCCD x front / back). The blur cause follows BUILD_MIX (defocus 35,
+wrong focus point 15.7, gaussian 10.7, motion 8.7, shake 8.7, low light 8.7, low resolution 6.7, zoom 5.7 %), over
+L1 and over L2 + L3 separately, so the cause never predicts the label. A cause without an L2 (or L3) level would
+send all its NOK images to the other bucket; the rest of that bucket is then filled by the other causes.
 Originals are re-saved through the same JPEG encoder as the augmented images, so re-encoding is not a label cue.
+
+Config: defaults live in blur_augment.py. Override them with
+    --config my.json     any subset of the JSON printed by --print-config (shares, mix, card_levels,
+                         focus_levels, focus); a blur type listed under card_levels gets exactly the levels given
+    --shares orig=0.25,L1=0.25,L2=0.30,L3=0.20      --mix defocus=0.4,focus=0.15,...      (applied after --config)
+The effective config is written to <out-dir>/config.json.
 
 Card geometry: blur sizes are fractions of the card width and the wrong-focus blur is laid out on the card, so
 the card position is read from the OCR export when one is given (--ocr-root): an image
@@ -23,10 +27,13 @@ out slightly too strong when the card fills only part of the frame.
 
 Usage:
     python blur_build_dataset.py --in-dir data/sharp_all --ocr-root data/export_4788/ocr --out-dir data/blur_train
-    python blur_build_dataset.py --in-dir <folder> --out-dir <out> --dry-run      # only print the plan
+    python blur_build_dataset.py --in-dir <folder> --dry-run                      # only print the plan
+    python blur_build_dataset.py --print-config > my.json                         # config template
 Outputs:
     <out-dir>/OK/<DOCUMENT>/<name>.jpg, <out-dir>/NOK/<DOCUMENT>/<name>.jpg
-    <out-dir>/manifest.csv   one row per image: source, document, label, role, blur, level, t, params
+    <out-dir>/manifest.csv   one row per image: source, document, label, role (orig / L1 / L2 / L3), blur, level,
+                             t, params
+    <out-dir>/config.json    the config used
 Tested with albumentations 1.4.18.
 """
 
@@ -43,8 +50,9 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from blur_augment import (BUILD_MIX, CARD_LEVELS, FOCUS_LEVELS, apply_blur, card_geometry, draw,  # noqa: E402
-                          focus_blur, focus_config, level_label, shake_path)
+from blur_augment import (BUILD_MIX, BUILD_SHARES, CARD_LEVELS, FOCUS_LEVELS, apply_blur,  # noqa: E402
+                          apply_config, card_geometry, current_config, draw, dump_config, focus_blur, focus_config, level_class,
+                          load_config, shake_path)
 
 EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
@@ -88,35 +96,66 @@ def card_info(img_path, ocr_root, idx):
 
 # ---------------------------------------------------------------- plan
 
-def plan(items, a, rng):
-    """Assign role, blur cause, level and value to every image (in the main process, so it is reproducible)."""
-    kinds = list(BUILD_MIX)
-    weights = np.array([BUILD_MIX[k] for k in kinds], float)
-    weights /= weights.sum()
+def quotas(n, weights):
+    """Split n into integer counts proportional to weights (largest remainder), so small groups stay exact."""
+    keys = [k for k, w in weights.items() if w > 0]
+    if not keys or n <= 0:
+        return {k: 0 for k in weights}
+    tot = sum(weights[k] for k in keys)
+    raw = {k: n * weights[k] / tot for k in keys}
+    out = {k: int(np.floor(v)) for k, v in raw.items()}
+    for k in sorted(keys, key=lambda k: raw[k] - out[k], reverse=True)[:n - sum(out.values())]:
+        out[k] += 1
+    return out
+
+
+def levels_of(kind):
+    return FOCUS_LEVELS if kind == "focus" else CARD_LEVELS[kind]
+
+
+def plan(items, rng):
+    """Assign bucket (orig / L1 / L2 / L3), blur cause, level and value to every image, per document type.
+
+    Bucket sizes follow BUILD_SHARES exactly. NOK causes follow BUILD_MIX over L2 + L3 together; a cause without
+    an L2 (or L3) level goes to the other bucket, and the remaining places are spread over the other causes, so
+    the L2 / L3 shares hold. OK causes follow BUILD_MIX over L1."""
+    classes = {k: {level_class(lb) for lb, _ in levels_of(k)} for k in BUILD_MIX}
     by_doc = defaultdict(list)
     for it in items:
         by_doc[it["document"]].append(it)
-    jobs = []
+    jobs, warn = [], []
     for doc in sorted(by_doc):
         group = [by_doc[doc][i] for i in rng.permutation(len(by_doc[doc]))]
-        n = len(group)
-        n_nok = int(round(n * a.nok_share))
-        n_aug_ok = int(round((n - n_nok) * a.aug_ok_share))
-        roles = ["aug_nok"] * n_nok + ["aug_ok"] * n_aug_ok + ["orig"] * (n - n_nok - n_aug_ok)
-        for it, role in zip(group, roles):
-            job = {**it, "role": role, "label": "NOK" if role == "aug_nok" else "OK",
-                   "blur": "", "level": "", "band": None, "t": None, "seed": int(rng.integers(1 << 31))}
-            if role != "orig":
-                kind = str(rng.choice(kinds, p=weights))
-                levels = FOCUS_LEVELS if kind == "focus" else CARD_LEVELS[kind]
-                cand = [(lb, b) for lb, b in levels if level_label(lb) == job["label"]]
-                p = np.ones(len(cand))
-                if job["label"] == "NOK" and len(cand) > 1:
-                    p = np.array([a.nok_l3_share if lb == "L3" else (1 - a.nok_l3_share) / (len(cand) - 1)
-                                  for lb, _ in cand])
-                level, band = cand[int(rng.choice(len(cand), p=p / p.sum()))]
-                job.update(blur=kind, level=level, band=band, t=float(rng.uniform()))
+        q = quotas(len(group), BUILD_SHARES)
+        n_l1, n_l2, n_l3 = q.get("L1", 0), q.get("L2", 0), q.get("L3", 0)
+        # L1: causes in proportion
+        l1 = [k for k, c in quotas(n_l1, {k: w for k, w in BUILD_MIX.items() if "L1" in classes[k]}).items()
+              for _ in range(c)]
+        # NOK: causes in proportion over L2 + L3, then split
+        nok = [k for k, c in quotas(n_l2 + n_l3, {k: w for k, w in BUILD_MIX.items()
+                                                  if classes[k] & {"L2", "L3"}}).items() for _ in range(c)]
+        rng.shuffle(nok)
+        only3 = [i for i, k in enumerate(nok) if "L2" not in classes[nok[i]]]
+        only2 = [i for i, k in enumerate(nok) if "L3" not in classes[nok[i]]]
+        both = [i for i in range(len(nok)) if i not in set(only3) | set(only2)]
+        free3 = n_l3 - len(only3)
+        if free3 < 0 or free3 > len(both):
+            warn.append("%s: L3 share cannot be met exactly with this mix (L3 %d, forced %d)" % (doc, n_l3, len(only3)))
+            free3 = min(max(free3, 0), len(both))
+        to3 = set(only3) | set(rng.permutation(both)[:free3].tolist())
+        buckets = ["L1"] * len(l1) + ["L3" if i in to3 else "L2" for i in range(len(nok))]
+        kinds = l1 + nok
+        n_orig = len(group) - len(kinds)
+        for it, bucket, kind in zip(group, ["orig"] * n_orig + buckets, [""] * n_orig + kinds):
+            job = {**it, "role": bucket, "label": "NOK" if bucket in ("L2", "L3") else "OK",
+                   "blur": kind, "level": "", "band": None, "t": None, "seed": int(rng.integers(1 << 31))}
+            if bucket != "orig":
+                cand = [(lb, b) for lb, b in levels_of(kind) if level_class(lb) == bucket]
+                level, band = cand[int(rng.integers(len(cand)))]
+                job.update(level=level, band=band, t=float(rng.uniform()))
             jobs.append(job)
+    for w in warn:
+        print("WARNING " + w, file=sys.stderr)
     return jobs
 
 
@@ -150,20 +189,54 @@ def render(job):
         return {**job, "error": "%s: %s" % (type(e).__name__, e)}
 
 
+def report(jobs, in_dir):
+    n = len(jobs)
+    print("\n%d images from %s (card geometry: %s)" % (
+        n, in_dir, ", ".join("%s %d" % kv for kv in Counter(j["geometry"] for j in jobs).items())), file=sys.stderr)
+    buckets = ["orig", "L1", "L2", "L3"]
+    print("  %-16s %6s | %s | %6s %6s" % ("document", "n", " ".join("%6s" % b for b in buckets), "OK", "NOK"),
+          file=sys.stderr)
+    for doc in sorted({j["document"] for j in jobs}) + ["(all)"]:
+        js = [j for j in jobs if doc == "(all)" or j["document"] == doc]
+        c = Counter(j["role"] for j in js)
+        print("  %-16s %6d | %s | %6d %6d" % (doc, len(js), " ".join("%6d" % c[b] for b in buckets),
+                                              c["orig"] + c["L1"], c["L2"] + c["L3"]), file=sys.stderr)
+    print("  share of all     %6s | %s |" % ("", " ".join("%5.1f%%" % (100.0 * sum(j["role"] == b for j in jobs) / n)
+                                                          for b in buckets)), file=sys.stderr)
+    print("\n  cause       total   share |     L1     L2     L3   (levels)", file=sys.stderr)
+    aug = [j for j in jobs if j["role"] != "orig"]
+    for k in BUILD_MIX:
+        js = [j for j in aug if j["blur"] == k]
+        c = Counter(j["role"] for j in js)
+        lv = Counter(j["level"] for j in js)
+        print("  %-9s %7d  %5.1f%% | %6d %6d %6d   %s" % (
+            k, len(js), 100.0 * len(js) / max(len(aug), 1), c["L1"], c["L2"], c["L3"],
+            " ".join("%s:%d" % kv for kv in sorted(lv.items()))), file=sys.stderr)
+
+
 # ---------------------------------------------------------------- main
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--in-dir", required=True, type=Path, help="folder of sharp card images (searched recursively)")
-    ap.add_argument("--out-dir", required=True, type=Path)
+    ap.add_argument("--in-dir", type=Path, help="folder of sharp card images (searched recursively)")
+    ap.add_argument("--out-dir", type=Path)
     ap.add_argument("--ocr-root", type=Path, help="OCR export with card_location / card_size / document (recommended)")
-    ap.add_argument("--nok-share", type=float, default=0.55)
-    ap.add_argument("--aug-ok-share", type=float, default=0.5)
-    ap.add_argument("--nok-l3-share", type=float, default=0.4)
+    ap.add_argument("--config", type=Path,
+                    help="JSON file overriding shares / mix / levels / focus settings (template: --print-config)")
+    ap.add_argument("--shares", help="share of the whole set per bucket, e.g. orig=0.25,L1=0.25,L2=0.30,L3=0.20")
+    ap.add_argument("--mix", help="share of each blur cause, e.g. defocus=0.4,focus=0.15,gaussian=0.1,...")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--dry-run", action="store_true", help="print the plan, write nothing")
+    ap.add_argument("--print-config", action="store_true", help="print the effective config as JSON and exit")
     a = ap.parse_args()
+    load_config(a.config, a.mix, a.shares)
+    if a.print_config:
+        print(dump_config())
+        return
+    if a.in_dir is None or (a.out_dir is None and not a.dry_run):
+        ap.error("--in-dir and --out-dir are required")
+    a.out_dir = a.out_dir or Path("-")
 
     paths = sorted(p for p in a.in_dir.rglob("*") if p.suffix.lower() in EXTS and not p.name.startswith("."))
     if not paths:
@@ -183,35 +256,17 @@ def main():
         items.append({"path": str(p), "source": str(rel), "document": doc, "info": info, "geometry": geo,
                       "stem": stem})
     rng = np.random.default_rng(a.seed)
-    jobs = plan(items, a, rng)
+    jobs = plan(items, rng)
     for j in jobs:
         j["out"] = str(a.out_dir / j["label"] / j["document"] / (j["stem"] + ".jpg"))
-
-    print("\n%d images from %s (card geometry: %s)" % (
-        len(jobs), a.in_dir, ", ".join("%s %d" % kv for kv in Counter(j["geometry"] for j in jobs).items())),
-        file=sys.stderr)
-    print("  %-16s %6s | %5s %5s %7s | %5s" % ("document", "n", "orig", "augOK", "OK", "NOK"), file=sys.stderr)
-    for doc in sorted({j["document"] for j in jobs}) + ["(all)"]:
-        js = [j for j in jobs if doc == "(all)" or j["document"] == doc]
-        c = Counter(j["role"] for j in js)
-        print("  %-16s %6d | %5d %5d %7s | %5d" % (doc, len(js), c["orig"], c["aug_ok"],
-                                                   "%d %.0f%%" % (c["orig"] + c["aug_ok"],
-                                                                  100.0 * (c["orig"] + c["aug_ok"]) / len(js)),
-                                                   c["aug_nok"]), file=sys.stderr)
-    aug = [j for j in jobs if j["role"] != "orig"]
-    print("  augmented by cause:", file=sys.stderr)
-    for k in BUILD_MIX:
-        ok = sum(j["blur"] == k and j["label"] == "OK" for j in aug)
-        nok = sum(j["blur"] == k and j["label"] == "NOK" for j in aug)
-        lv = Counter(j["level"] for j in aug if j["blur"] == k)
-        print("    %-9s %5d (%4.1f%%)  OK %4d  NOK %4d   %s" % (
-            k, ok + nok, 100.0 * (ok + nok) / max(len(aug), 1), ok, nok,
-            " ".join("%s:%d" % kv for kv in sorted(lv.items()))), file=sys.stderr)
+    report(jobs, a.in_dir)
     if a.dry_run:
         return
 
     a.out_dir.mkdir(parents=True, exist_ok=True)
-    with Pool(a.workers) as pool:
+    cfg = current_config()
+    (a.out_dir / "config.json").write_text(dump_config(cfg), encoding="utf-8")
+    with Pool(a.workers, initializer=apply_config, initargs=(cfg,)) as pool:   # workers re-import the defaults
         done = list(tqdm(pool.imap_unordered(render, jobs, chunksize=4), total=len(jobs), desc="render", unit="img"))
 
     cols = ["source", "document", "geometry", "card_width_px", "label", "role", "blur", "level", "band", "t",
