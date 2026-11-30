@@ -164,6 +164,8 @@ def compare(field, ocr, gt, kind, max_cer):
         return "missing", ""
     if kind == "sex":
         return ("correct" if norm_sex(ocr) == norm_sex(gt) else "wrong"), ""
+    if kind == "expiry" and norm(ocr) in ("KHÔNG THỜI HẠN", "KHONG THOI HAN") and gt == "31/12/2099":
+        return "correct", ""  # cards without expiry print "Không thời hạn"; the MRZ encodes it as 31/12/2099
     if kind == "nationality":
         return ("correct" if norm_nat(ocr) == norm_nat(gt) else "wrong"), ""
     if kind == "noaccent":
@@ -235,6 +237,11 @@ def main():
     a = ap.parse_args()
 
     pairs, images = build_pair_gt(a.gt)
+    # gt.csv may also hold rows of images that are not in --ocr-root (they only donate ground truth to their pair)
+    n_all = len(images)
+    images = [(pid, rel) for pid, rel in images if (a.ocr_root / (str(rel) + ".json")).exists()]
+    if len(images) < n_all:
+        print("skipped %d gt rows without an OCR json in %s" % (n_all - len(images), a.ocr_root), file=sys.stderr)
     try:
         from tqdm import tqdm
         images = tqdm(images, unit="img", desc="gt_compare")
