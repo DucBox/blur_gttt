@@ -69,8 +69,8 @@ Riêng `blur_build_dataset.py` còn tìm theo tên file trong toàn bộ `--ocr-
 Sinh hai đầu (nhẹ nhất / nặng nhất) của mọi dải, mỗi loại thẻ 1 ảnh (thẻ rộng nhất), rồi dựng trang xem:
 
 ```
-python tools/blur_augment.py --src-dir data/sharp_src --ocr-root data/export_4788/ocr --out-dir data/blur_aug
-python tools/blur_review_html.py --aug-dir data/blur_aug
+python tools/blur/blur_augment.py --src-dir data/sharp_src --ocr-root data/export_4788/ocr --out-dir data/blur_aug
+python tools/blur/blur_review_html.py --aug-dir data/blur_aug
 ```
 
 Mở `data/blur_aug/review.html`. Cột trái có 2 tab **Blur card** / **Blur vùng**; phía trên là 4 tab loại thẻ. Mỗi dòng là một mức: trái là **min**, phải là **max**, kèm nhãn OK / NOK. Ở Blur vùng, chấm đỏ là điểm lấy nét, nét đứt là dải nét. Bấm vào ảnh để mở ảnh gốc.
@@ -89,7 +89,7 @@ Tham số hay dùng:
 Ví dụ dùng đúng 4 ảnh:
 
 ```
-python tools/blur_augment.py --src-dir data/sharp_src --ocr-root data/export_4788/ocr --out-dir data/blur_aug \
+python tools/blur/blur_augment.py --src-dir data/sharp_src --ocr-root data/export_4788/ocr --out-dir data/blur_aug \
     --only pair_14020_1,pair_93651_2,pair_12226_2,pair_10531_1
 ```
 
@@ -98,7 +98,7 @@ python tools/blur_augment.py --src-dir data/sharp_src --ocr-root data/export_478
 ## 2. Dựng bộ dữ liệu: `blur_build_dataset.py`
 
 ```
-python tools/blur_build_dataset.py --in-dir <thư mục ảnh nét> --ocr-root data/export_4788/ocr --out-dir data/blur_train
+python tools/blur/blur_build_dataset.py --in-dir <thư mục ảnh nét> --ocr-root data/export_4788/ocr --out-dir data/blur_train
 ```
 
 Thêm `--dry-run` để chỉ in kế hoạch chia, không ghi ảnh.
