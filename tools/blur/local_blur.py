@@ -155,7 +155,7 @@ REGION_WOBBLE = 0.35             # edge wobble: distance perturbed by up to this
 REGION_CORE_VAR = 0.10           # radius inside the cluster varies by +- this share
 REGION_JITTER = 0.03             # training: boxes shifted by up to this (card size share)
 REGION_AREA = (0.75, 1.30)       # training: area of every box x this (same centre, clipped to the card)
-REGION_HALF_SHARE = 0.4          # training: share of the 4 halves (nua_*) among the regions, the rest goes to the
+REGION_HALF_SHARE = 0.2          # training: share of the 4 halves (nua_*) among the regions, the rest goes to the
                                  # text clusters (where the production false accepts are)
 
 

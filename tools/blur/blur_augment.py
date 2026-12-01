@@ -95,9 +95,10 @@ def level_class(level):
 # Motion and zoom are kept above what was seen so the model still meets them.
 # 2026-12-01: production FAR comes from REGIONAL blur on the small text (date block, Cuc truong, finger labels...)
 # that the model never saw: 'focus' (wrong focus point) is replaced by 'region' (local_blur.py: blur on text clusters
-# / card halves), defocus 35 -> 20 and region 30.
-BUILD_MIX = {"defocus": 0.20, "region": 0.30, "gaussian": 0.11, "motion": 0.09, "shake": 0.08,
-             "lowlight": 0.09, "lowres": 0.07, "zoom": 0.06}
+# / card halves), defocus 35 -> 20. 2026-12-01 (2): region 35, motion 8, shake 7, lowlight 6 (its noise is far above
+# real cards, kept small until fixed).
+BUILD_MIX = {"defocus": 0.20, "region": 0.35, "gaussian": 0.11, "motion": 0.08, "shake": 0.07,
+             "lowlight": 0.06, "lowres": 0.07, "zoom": 0.06}
 # Wrong focus on a tilted card. The card is a plane, so points at equal depth lie on a LINE: the sharp zone is a
 # band through the focus point, and defocus grows with the distance from that band along the tilt direction.
 # Every image draws its own configuration (nothing fixed):
@@ -111,7 +112,7 @@ LEVEL_ORDER = ["L1-", "L1", "L1+", "L2-", "L2", "L2+", "L3"]
 
 # Dataset build: share of the WHOLE set per bucket (orig = sharp image kept as is). L3 is kept small: it is so
 # blurry that it teaches little; the weight goes to L2, next to the OK / NOK border.
-BUILD_SHARES = {"orig": 0.15, "L1": 0.35, "L2": 0.35, "L3": 0.15}   # 2026-12-01: weight on the OK / NOK border
+BUILD_SHARES = {"orig": 0.15, "L1": 0.30, "L2": 0.40, "L3": 0.15}   # 2026-12-01: weight on the OK / NOK border
 
 
 # ---------------------------------------------------------------- config (JSON file / command line)

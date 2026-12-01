@@ -3,13 +3,13 @@
 
 Every input image is used exactly once, in one bucket (share of the whole set, BUILD_SHARES):
     orig   kept as is                                     -> OK    15 %
-    L1     ONE augmentation inside an OK band (L1-, L1)   -> OK    35 %
-    L2     ONE augmentation inside an L2 band             -> NOK   35 %
+    L1     ONE augmentation inside an OK band (L1-, L1)   -> OK    30 %
+    L2     ONE augmentation inside an L2 band             -> NOK   40 %
     L3     ONE augmentation inside an L3 band             -> NOK   15 %  (very blurry = easy, kept smaller)
 The split is exact per document type (CC / CCCD x front / back). The blur cause follows BUILD_MIX (defocus 20,
-regional 30, gaussian 11, motion 9, shake 8, low light 9, low resolution 7, zoom 6 %), over L1 and over L2 + L3
+regional 35, gaussian 11, motion 8, shake 7, low light 6, low resolution 7, zoom 6 %), over L1 and over L2 + L3
 separately, so the cause never predicts the label. 'region' (local_blur.py) blurs one text cluster or card half
-(clusters 60 %, halves 40 %, size x0.75-1.30, fading edge) and is only possible for the 4 chip documents with
+(clusters 80 %, halves 20 %, size x0.75-1.30, fading edge) and is only possible for the 4 chip documents with
 regions defined; other documents share its places among the other causes. A cause without an L2 (or L3) level would
 send all its NOK images to the other bucket; the rest of that bucket is then filled by the other causes.
 Originals are re-saved through the same JPEG encoder as the augmented images, so re-encoding is not a label cue.
@@ -18,7 +18,7 @@ Config: defaults live in blur_augment.py. Override them with
     --config my.json     any subset of the JSON printed by --print-config (shares, mix, card_levels,
                          region_levels, region, focus_levels, focus); a blur type listed under card_levels gets
                          exactly the levels given
-    --shares orig=0.15,L1=0.35,L2=0.35,L3=0.15      --mix defocus=0.20,region=0.30,...    (applied after --config)
+    --shares orig=0.15,L1=0.30,L2=0.40,L3=0.15      --mix defocus=0.20,region=0.35,...    (applied after --config)
 The effective config is written to <out-dir>/config.json.
 
 Card geometry: blur sizes are fractions of the card width and the wrong-focus blur is laid out on the card, so
@@ -248,7 +248,7 @@ def main():
     ap.add_argument("--ocr-root", type=Path, help="OCR export with card_location / card_size / document (recommended)")
     ap.add_argument("--config", type=Path,
                     help="JSON file overriding shares / mix / levels / focus settings (template: --print-config)")
-    ap.add_argument("--shares", help="share of the whole set per bucket, e.g. orig=0.15,L1=0.35,L2=0.35,L3=0.15")
+    ap.add_argument("--shares", help="share of the whole set per bucket, e.g. orig=0.15,L1=0.30,L2=0.40,L3=0.15")
     ap.add_argument("--mix", help="share of each blur cause, e.g. defocus=0.4,focus=0.15,gaussian=0.1,...")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
