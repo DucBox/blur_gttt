@@ -43,7 +43,10 @@ Check `cut_card_log.csv` in each output folder for skipped images (`no_ocr_json`
 python split.py --config configs/blur_576x352.yaml          # split.src -> data.root/{train,val} (real copies; split.link=move to save disk)
 ```
 By identity (`pair_<id>`: an original and its blurs never cross), stratified on class, document type, card
-resolution bucket, blur type, blur level and type x level (`split.stratify`), so val holds ~15% of each.
+resolution bucket, role (orig / L1 / L2 / L3), blur type, blur level and type x level (`split.stratify`), so val
+holds ~15% of each. Role / blur / level come from `split.meta` = the `manifest.csv` that
+`tools/blur/blur_build_dataset.py` writes next to `OK/` and `NOK/` (matched by file stem); without it they are
+parsed from the file names (`split.blur_regex`) and show as `unknown` when the names do not carry them.
 Read `split_report.txt` (flags strata missing from val or far off target); `split.csv` lists every image.
 
 ## 4. Train

@@ -13,7 +13,9 @@ Rules
         class       OK / NOK folder
         doc         document type found in the path (split.doc_regex), e.g. CCCD_FRONT_CHIP
         res         card width bucket (split.res_buckets), the data has ~720 px and ~1450 px cards
-        blur, level blur type / level parsed from the file name (split.blur_regex), 'none' for the sharp class
+        role        orig / L1 / L2 / L3 (needs split.meta): OK holds untouched originals AND light L1 blurs
+        blur, level blur type / level from split.meta (manifest.csv of tools/blur/blur_build_dataset.py) or,
+                    without it, parsed from the file name (split.blur_regex) with 'none' for the sharp class
         blur_level  blur x level
   - phase 1 puts at least one identity of every stratum (present in >= 2 identities) into val,
     phase 2 fills val up to the ratio, rarest strata first, choosing identities that fill missing strata
@@ -54,22 +56,45 @@ def res_label(width, buckets):
     return f">={lo}px"
 
 
-def describe(path, cls, neg_cls, sc, group_regex):
+def load_meta(path):
+    """manifest.csv of tools/blur/blur_build_dataset.py -> {file stem: (role, blur, level)}.
+    The cut cards keep the stem of the augmented image (only the extension changes), so the stem is the key."""
+    meta, dup = {}, 0
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            if not r.get("output"):
+                continue                                   # failed render
+            stem = Path(r["output"]).stem
+            dup += stem in meta
+            role = r.get("role") or "unknown"
+            blur = r.get("blur") or ("none" if role == "orig" else "unknown")
+            level = r.get("level") or ("0" if role == "orig" else "unknown")
+            meta[stem] = (role, blur, level)
+    if dup:
+        print(f"[split] WARNING: {dup} duplicated file stems in {path}, the last row wins")
+    return meta
+
+
+def describe(path, cls, neg_cls, sc, group_regex, meta=None):
     s = str(path)
     m = re.search(sc["doc_regex"], s)
     doc = m.group(0) if m else "unknown"
     with Image.open(path) as im:          # reads the header only
         w, h = im.size
     width = max(w, h)
+    role = "n/a"
     m = re.search(sc["blur_regex"], path.stem)
-    if m:
+    if meta is not None and path.stem in meta:
+        role, blur, level = meta[path.stem]
+    elif m:
         blur, level = m.group("blur"), m.group("level")
-    elif cls == neg_cls:
+    elif cls == neg_cls and meta is None:
         blur, level = "none", "0"
     else:
         blur, level = "unknown", "unknown"
-    return dict(group=group_of(path, group_regex), cls=cls, doc=doc, width=width,
-                res=res_label(width, sc["res_buckets"]), blur=blur, level=level, blur_level=f"{blur}_L{level}")
+    lv = level if level.startswith("L") or level == "unknown" else f"L{level}"
+    return dict(group=group_of(path, group_regex), cls=cls, doc=doc, width=width, role=role,
+                res=res_label(width, sc["res_buckets"]), blur=blur, level=level, blur_level=f"{blur}_{lv}")
 
 
 def stratified_group_split(items, strata, ratio, seed, tolerance=0.25):
@@ -198,13 +223,16 @@ def main():
     strata = list(sc["stratify"])
 
     # scan
+    meta = load_meta(sc["meta"]) if sc.get("meta") else None
+    if meta is not None:
+        print(f"[split] blur metadata: {len(meta)} rows from {sc['meta']}")
     items = []
     for cls in classes:
         d = src / cls
         if not d.is_dir():
             raise SystemExit(f"class folder missing: {d}")
         for p in list_images(d):
-            it = describe(p, cls, classes[0], sc, dc.get("group_regex"))
+            it = describe(p, cls, classes[0], sc, dc.get("group_regex"), meta)
             it["path"] = p
             items.append(it)
     if not items:
@@ -219,8 +247,9 @@ def main():
             it["doc"] = doc_of[it["group"]]
     unk = [it for it in items if it["blur"] == "unknown"]
     if unk:
-        print(f"[split] WARNING: blur type/level not parsed for {len(unk)} images of class {classes[1:]} "
-              f"(split.blur_regex), e.g. {[it['path'].name for it in unk[:3]]}")
+        src_txt = "not in split.meta" if meta is not None else "not parsed by split.blur_regex (set split.meta)"
+        print(f"[split] WARNING: blur type/level {src_txt} for {len(unk)} images, "
+              f"e.g. {[it['path'].name for it in unk[:3]]}")
 
     val = stratified_group_split(items, strata, float(sc["val_ratio"]), int(cfg["train"]["seed"]))
     text, warn = report(items, val, strata, float(sc["val_ratio"]))
@@ -235,12 +264,12 @@ def main():
     materialize(items, val, src, out, sc.get("link", "copy"))
     with open(out / "split.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["split", "class", "identity", "doc", "card_width", "res", "blur", "level", "src", "dst"])
+        w.writerow(["split", "class", "identity", "doc", "card_width", "res", "role", "blur", "level", "src", "dst"])
         for it in items:
-            w.writerow([it["split"], it["cls"], it["group"], it["doc"], it["width"], it["res"], it["blur"],
-                        it["level"], it["path"], it["dst"]])
+            w.writerow([it["split"], it["cls"], it["group"], it["doc"], it["width"], it["res"], it["role"],
+                        it["blur"], it["level"], it["path"], it["dst"]])
     (out / "split_report.txt").write_text(text + "\n")
-    print(f"\n[split] {out}/train, {out}/val ({sc.get('link', 'symlink')}), split.csv, split_report.txt"
+    print(f"\n[split] {out}/train, {out}/val ({sc.get('link', 'copy')}), split.csv, split_report.txt"
           + (f" | {warn} strata flagged above" if warn else ""))
 
 

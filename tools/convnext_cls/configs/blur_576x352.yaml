@@ -16,7 +16,10 @@ data:
 split:                         # split.py (offline): <src>/<class>/** -> <data.root>/{train,val}/<class>/**
   src: data/blur_cards         # cut_card.py outputs
   val_ratio: 0.15
-  stratify: [class, doc, res, blur, level, blur_level]
+  # blur metadata: manifest.csv written by tools/blur/blur_build_dataset.py next to OK/ and NOK/
+  # (role orig/L1/L2/L3, blur, level per image). null = parse blur_regex from the file names instead.
+  meta: null
+  stratify: [class, doc, res, role, blur, level, blur_level]
   doc_regex: '(CCCD|CMND|CMQD|CC)_(FRONT|BACK)(_CHIP)?'
   res_buckets: [1000]          # card width thresholds (px): the data has ~720 px and ~1450 px cards
   # blur type / level from the file name (non-sharp classes), e.g. ..._defocus_L2.png, focus_1_L1_max.png
