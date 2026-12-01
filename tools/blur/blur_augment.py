@@ -16,6 +16,9 @@ Two modes:
             is a band through the focus point (across the tilt) and defocus grows with the distance from it along
             the tilt. Point, tilt direction, band width and blur ramp are drawn at random per image (focus_config),
             with the point biased to the card edges; geometry is in card coordinates mapped by the card homography.
+            No longer in the default dataset mix (replaced by 'region'), kept for review / experiments.
+    region  (local_blur.py) blur on a chosen text cluster or card half, fading out with an organic edge, light base
+            blur elsewhere; the level is the radius inside the region. Used by blur_build_dataset.py only.
 
 Severity: every level is a narrow BAND, written (lightest, heaviest). Synthetic data draws a value inside the band
 (--samples K); for review the two ends are rendered (min = lightest, max = heaviest, default). Sizes are fractions
@@ -47,23 +50,28 @@ import albumentations as A
 import cv2
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import local_blur as lb  # noqa: E402
+
 # Bands per level: {parameter: (lightest, heaviest)}. r / len / sigma are fractions of the card width;
 # factor is the zoom factor; width is the card width in px after downscale; noise is a sigma on 0-255.
 # Bands agreed after visual review (2026-11-30): L1 = still OK, L2 / L3 = NOK (see LEVEL_LABEL).
+# 2026-12-01 (production FAR high): L1 max ~10% lighter and L2 min ~7-8% lighter for every type, so the OK class
+# stops at milder blur and NOK starts earlier.
 CARD_LEVELS = {
-    "defocus": [("L1", {"r": (0.0018, 0.0033)}), ("L2", {"r": (0.0040, 0.0054)}), ("L3", {"r": (0.0060, 0.0080)})],
-    "motion": [("L1", {"len": (0.0050, 0.0072)}), ("L2", {"len": (0.0090, 0.0143)}),
+    "defocus": [("L1", {"r": (0.0018, 0.0030)}), ("L2", {"r": (0.0037, 0.0054)}), ("L3", {"r": (0.0060, 0.0080)})],
+    "motion": [("L1", {"len": (0.0050, 0.0065)}), ("L2", {"len": (0.0083, 0.0143)}),
                ("L3", {"len": (0.0180, 0.0220)})],
-    "shake": [("L1", {"len": (0.0040, 0.0075)}), ("L2", {"len": (0.0117, 0.0143)}),
+    "shake": [("L1", {"len": (0.0040, 0.0068)}), ("L2", {"len": (0.0108, 0.0143)}),
               ("L3", {"len": (0.0180, 0.0220)})],
-    "gaussian": [("L1", {"sigma": (0.00135, 0.0022)}), ("L2", {"sigma": (0.0025, 0.0033)}),
+    "gaussian": [("L1", {"sigma": (0.00135, 0.0020)}), ("L2", {"sigma": (0.0023, 0.0033)}),
                  ("L3", {"sigma": (0.0035, 0.0044)})],
-    "zoom": [("L1", {"factor": (1.011, 1.017)}), ("L2", {"factor": (1.032, 1.038)}),
+    "zoom": [("L1", {"factor": (1.011, 1.015)}), ("L2", {"factor": (1.029, 1.038)}),
              ("L3", {"factor": (1.046, 1.054)})],
-    "lowres": [("L1", {"width": (340, 300), "jpeg_q": (87, 83)}), ("L2", {"width": (260, 215), "jpeg_q": (72, 63)}),
+    "lowres": [("L1", {"width": (340, 310), "jpeg_q": (87, 84)}), ("L2", {"width": (270, 215), "jpeg_q": (74, 63)}),
                ("L3", {"width": (190, 170), "jpeg_q": (58, 52)})],
-    "lowlight": [("L1", {"len": (0.0036, 0.0044), "noise": (4.5, 5.5)}),
-                 ("L2", {"len": (0.0099, 0.0110), "noise": (10.0, 11.0)}),     # the old L3 band cut in two
+    "lowlight": [("L1", {"len": (0.0036, 0.0040), "noise": (4.5, 5.0)}),
+                 ("L2", {"len": (0.0091, 0.0110), "noise": (9.5, 11.0)}),      # the old L3 band cut in two
                  ("L3", {"len": (0.0110, 0.0121), "noise": (11.0, 12.0)})],
 }
 # Wrong focus point: L1-, L1 = OK, L2, L3 = NOK.
@@ -85,8 +93,11 @@ def level_class(level):
 # 12 very blurry), classified by eye: ~60% uniform defocus, ~10% defocus varying across the card (wrong focus point),
 # ~10% motion / tremor (3 of the 12 very blurry), ~12% dim light (grain + noise-reduction smear), ~5% low resolution.
 # Motion and zoom are kept above what was seen so the model still meets them.
-BUILD_MIX = {"defocus": 0.35, "focus": 0.157, "gaussian": 0.107, "motion": 0.087, "shake": 0.087,
-             "lowlight": 0.087, "lowres": 0.067, "zoom": 0.057}   # defocus 40 -> 35, the 5 spread evenly
+# 2026-12-01: production FAR comes from REGIONAL blur on the small text (date block, Cuc truong, finger labels...)
+# that the model never saw: 'focus' (wrong focus point) is replaced by 'region' (local_blur.py: blur on text clusters
+# / card halves), defocus 35 -> 20 and region 30.
+BUILD_MIX = {"defocus": 0.20, "region": 0.30, "gaussian": 0.11, "motion": 0.09, "shake": 0.08,
+             "lowlight": 0.09, "lowres": 0.07, "zoom": 0.06}
 # Wrong focus on a tilted card. The card is a plane, so points at equal depth lie on a LINE: the sharp zone is a
 # band through the focus point, and defocus grows with the distance from that band along the tilt direction.
 # Every image draws its own configuration (nothing fixed):
@@ -100,13 +111,17 @@ LEVEL_ORDER = ["L1-", "L1", "L1+", "L2-", "L2", "L2+", "L3"]
 
 # Dataset build: share of the WHOLE set per bucket (orig = sharp image kept as is). L3 is kept small: it is so
 # blurry that it teaches little; the weight goes to L2, next to the OK / NOK border.
-BUILD_SHARES = {"orig": 0.25, "L1": 0.25, "L2": 0.30, "L3": 0.20}
+BUILD_SHARES = {"orig": 0.15, "L1": 0.35, "L2": 0.35, "L3": 0.15}   # 2026-12-01: weight on the OK / NOK border
 
 
 # ---------------------------------------------------------------- config (JSON file / command line)
 
 FOCUS_KEYS = {"edge_share": "FOCUS_EDGE_SHARE", "edge_in": "FOCUS_EDGE_IN", "min_off": "FOCUS_MIN_OFF",
               "tilt_spread": "FOCUS_TILT_SPREAD", "band": "FOCUS_BAND", "gamma": "FOCUS_GAMMA"}
+# region mode settings (globals of local_blur.py)
+REGION_KEYS = {"heavy_factor": "HEAVY_FACTOR", "spread": "REGION_SPREAD", "base": "REGION_BASE",
+               "wobble": "REGION_WOBBLE", "core_var": "REGION_CORE_VAR", "jitter": "REGION_JITTER",
+               "area": "REGION_AREA", "half_share": "REGION_HALF_SHARE"}
 
 
 def current_config():
@@ -118,7 +133,10 @@ def current_config():
             "mix": dict(BUILD_MIX),
             "shares": dict(BUILD_SHARES),
             "focus": {k: (list(globals()[g]) if isinstance(globals()[g], tuple) else globals()[g])
-                      for k, g in FOCUS_KEYS.items()}}
+                      for k, g in FOCUS_KEYS.items()},
+            "region_levels": {k: list(v) for k, v in lb.REGION_LEVELS.items()},
+            "region": {k: (list(getattr(lb, g)) if isinstance(getattr(lb, g), tuple) else getattr(lb, g))
+                       for k, g in REGION_KEYS.items()}}
 
 
 def dump_config(cfg=None):
@@ -139,7 +157,7 @@ def apply_config(cfg):
     if cfg.get("focus_levels"):
         FOCUS_LEVELS[:] = lv(cfg["focus_levels"])
     if cfg.get("mix"):
-        unknown = set(cfg["mix"]) - set(CARD_LEVELS) - {"focus"}
+        unknown = set(cfg["mix"]) - set(CARD_LEVELS) - {"focus", "region"}
         if unknown:
             raise ValueError("mix: unknown blur type(s) %s" % sorted(unknown))
         BUILD_MIX.clear()
@@ -154,6 +172,16 @@ def apply_config(cfg):
         if k not in FOCUS_KEYS:
             raise ValueError("focus: unknown key %s (use %s)" % (k, ", ".join(FOCUS_KEYS)))
         globals()[FOCUS_KEYS[k]] = tuple(v) if isinstance(v, list) else v
+    if cfg.get("region_levels"):
+        unknown = set(cfg["region_levels"]) - {"L1", "L2", "L3"}
+        if unknown:
+            raise ValueError("region_levels: unknown level(s) %s (use L1, L2, L3)" % sorted(unknown))
+        lb.REGION_LEVELS.clear()
+        lb.REGION_LEVELS.update({k: tuple(v) for k, v in cfg["region_levels"].items()})
+    for k, v in (cfg.get("region") or {}).items():
+        if k not in REGION_KEYS:
+            raise ValueError("region: unknown key %s (use %s)" % (k, ", ".join(REGION_KEYS)))
+        setattr(lb, REGION_KEYS[k], tuple(v) if isinstance(v, list) else v)
 
 
 def parse_pairs(text):

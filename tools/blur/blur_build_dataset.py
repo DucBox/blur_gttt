@@ -2,20 +2,23 @@
 """Build the OK / NOK blur training set from a folder of sharp ID-card images.
 
 Every input image is used exactly once, in one bucket (share of the whole set, BUILD_SHARES):
-    orig   kept as is                                     -> OK    25 %
-    L1     ONE augmentation inside an OK band (L1-, L1)   -> OK    25 %
-    L2     ONE augmentation inside an L2 band             -> NOK   30 %
-    L3     ONE augmentation inside an L3 band             -> NOK   20 %  (very blurry = easy, kept smaller)
-The split is exact per document type (CC / CCCD x front / back). The blur cause follows BUILD_MIX (defocus 35,
-wrong focus point 15.7, gaussian 10.7, motion 8.7, shake 8.7, low light 8.7, low resolution 6.7, zoom 5.7 %), over
-L1 and over L2 + L3 separately, so the cause never predicts the label. A cause without an L2 (or L3) level would
+    orig   kept as is                                     -> OK    15 %
+    L1     ONE augmentation inside an OK band (L1-, L1)   -> OK    35 %
+    L2     ONE augmentation inside an L2 band             -> NOK   35 %
+    L3     ONE augmentation inside an L3 band             -> NOK   15 %  (very blurry = easy, kept smaller)
+The split is exact per document type (CC / CCCD x front / back). The blur cause follows BUILD_MIX (defocus 20,
+regional 30, gaussian 11, motion 9, shake 8, low light 9, low resolution 7, zoom 6 %), over L1 and over L2 + L3
+separately, so the cause never predicts the label. 'region' (local_blur.py) blurs one text cluster or card half
+(clusters 60 %, halves 40 %, size x0.75-1.30, fading edge) and is only possible for the 4 chip documents with
+regions defined; other documents share its places among the other causes. A cause without an L2 (or L3) level would
 send all its NOK images to the other bucket; the rest of that bucket is then filled by the other causes.
 Originals are re-saved through the same JPEG encoder as the augmented images, so re-encoding is not a label cue.
 
 Config: defaults live in blur_augment.py. Override them with
     --config my.json     any subset of the JSON printed by --print-config (shares, mix, card_levels,
-                         focus_levels, focus); a blur type listed under card_levels gets exactly the levels given
-    --shares orig=0.25,L1=0.25,L2=0.30,L3=0.20      --mix defocus=0.4,focus=0.15,...      (applied after --config)
+                         region_levels, region, focus_levels, focus); a blur type listed under card_levels gets
+                         exactly the levels given
+    --shares orig=0.15,L1=0.35,L2=0.35,L3=0.15      --mix defocus=0.20,region=0.30,...    (applied after --config)
 The effective config is written to <out-dir>/config.json.
 
 Card geometry: blur sizes are fractions of the card width and the wrong-focus blur is laid out on the card, so
@@ -32,7 +35,7 @@ Usage:
 Outputs:
     <out-dir>/OK/<DOCUMENT>/<name>.jpg, <out-dir>/NOK/<DOCUMENT>/<name>.jpg
     <out-dir>/manifest.csv   one row per image: source, document, label, role (orig / L1 / L2 / L3), blur, level,
-                             t, params
+                             t, region (region blur only), params
     <out-dir>/config.json    the config used
 Tested with albumentations 1.4.18.
 """
@@ -53,6 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blur_augment import (BUILD_MIX, BUILD_SHARES, CARD_LEVELS, FOCUS_LEVELS, apply_blur,  # noqa: E402
                           apply_config, card_geometry, current_config, draw, dump_config, focus_blur, focus_config, level_class,
                           load_config, shake_path)
+import local_blur as lb  # noqa: E402
 
 EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
@@ -110,7 +114,14 @@ def quotas(n, weights):
 
 
 def levels_of(kind):
+    if kind == "region":
+        return [(lv, {"r": band}) for lv, band in lb.REGION_LEVELS.items()]
     return FOCUS_LEVELS if kind == "focus" else CARD_LEVELS[kind]
+
+
+def mix_for(doc):
+    """BUILD_MIX without the causes that cannot be rendered on this document type (region needs its regions)."""
+    return {k: w for k, w in BUILD_MIX.items() if k != "region" or doc in lb.REGIONS}
 
 
 def plan(items, rng):
@@ -128,11 +139,12 @@ def plan(items, rng):
         group = [by_doc[doc][i] for i in rng.permutation(len(by_doc[doc]))]
         q = quotas(len(group), BUILD_SHARES)
         n_l1, n_l2, n_l3 = q.get("L1", 0), q.get("L2", 0), q.get("L3", 0)
+        mix = mix_for(doc)
         # L1: causes in proportion
-        l1 = [k for k, c in quotas(n_l1, {k: w for k, w in BUILD_MIX.items() if "L1" in classes[k]}).items()
+        l1 = [k for k, c in quotas(n_l1, {k: w for k, w in mix.items() if "L1" in classes[k]}).items()
               for _ in range(c)]
         # NOK: causes in proportion over L2 + L3, then split
-        nok = [k for k, c in quotas(n_l2 + n_l3, {k: w for k, w in BUILD_MIX.items()
+        nok = [k for k, c in quotas(n_l2 + n_l3, {k: w for k, w in mix.items()
                                                   if classes[k] & {"L2", "L3"}}).items() for _ in range(c)]
         rng.shuffle(nok)
         only3 = [i for i, k in enumerate(nok) if "L2" not in classes[nok[i]]]
@@ -153,6 +165,8 @@ def plan(items, rng):
                 cand = [(lb, b) for lb, b in levels_of(kind) if level_class(lb) == bucket]
                 level, band = cand[int(rng.integers(len(cand)))]
                 job.update(level=level, band=band, t=float(rng.uniform()))
+                if kind == "region":
+                    job["region"] = lb.pick_region(rng, doc)
             jobs.append(job)
     for w in warn:
         print("WARNING " + w, file=sys.stderr)
@@ -173,7 +187,15 @@ def render(job):
         if job["role"] != "orig":
             rng = np.random.default_rng(job["seed"])
             v = draw(job["band"], job["t"])
-            if job["blur"] == "focus":
+            if job["blur"] == "region":
+                doc = job["document"]
+                cfg = lb.region_config(rng, doc, job["region"], job["level"], t=job["t"])
+                out, _ = lb.dof_blur(img, info, cfg)
+                prm = {"region": cfg["region"], "heavy": cfg["heavy"], "r_frac": round(cfg["target"], 5),
+                       "r0_frac": round(cfg["r0"], 5), "r_px": round(cfg["target"] * cw, 2),
+                       "spread": round(cfg["spread"], 3), "area": round(cfg["area"], 3), "seed": cfg["seed"],
+                       "boxes": [[round(x, 3) for x in b] for b in cfg["boxes"]]}
+            elif job["blur"] == "focus":
                 out, prm = focus_blur(img, v["r"], cw, H, quad, info["card_size"], focus_config(rng, info["card_size"]))
                 prm.pop("focus_line_px", None)
             else:
@@ -212,6 +234,13 @@ def report(jobs, in_dir):
         print("  %-9s %7d  %5.1f%% | %6d %6d %6d   %s" % (
             k, len(js), 100.0 * len(js) / max(len(aug), 1), c["L1"], c["L2"], c["L3"],
             " ".join("%s:%d" % kv for kv in sorted(lv.items()))), file=sys.stderr)
+    reg = [j for j in aug if j["blur"] == "region"]
+    if reg:
+        print("\n  region blur per document / region (L1 / L2 / L3)", file=sys.stderr)
+        for doc in sorted({j["document"] for j in reg}):
+            c = Counter((j["region"], j["role"]) for j in reg if j["document"] == doc)
+            print("  %s: %s" % (doc, ", ".join("%s %d/%d/%d" % (r, c[(r, "L1")], c[(r, "L2")], c[(r, "L3")])
+                                               for r in lb.REGIONS[doc])), file=sys.stderr)
 
 
 # ---------------------------------------------------------------- main
@@ -223,7 +252,7 @@ def main():
     ap.add_argument("--ocr-root", type=Path, help="OCR export with card_location / card_size / document (recommended)")
     ap.add_argument("--config", type=Path,
                     help="JSON file overriding shares / mix / levels / focus settings (template: --print-config)")
-    ap.add_argument("--shares", help="share of the whole set per bucket, e.g. orig=0.25,L1=0.25,L2=0.30,L3=0.20")
+    ap.add_argument("--shares", help="share of the whole set per bucket, e.g. orig=0.15,L1=0.35,L2=0.35,L3=0.15")
     ap.add_argument("--mix", help="share of each blur cause, e.g. defocus=0.4,focus=0.15,gaussian=0.1,...")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
@@ -270,7 +299,7 @@ def main():
         done = list(tqdm(pool.imap_unordered(render, jobs, chunksize=4), total=len(jobs), desc="render", unit="img"))
 
     cols = ["source", "document", "geometry", "card_width_px", "label", "role", "blur", "level", "band", "t",
-            "params", "output", "error"]
+            "region", "params", "output", "error"]
     with (a.out_dir / "manifest.csv").open("w", newline="", encoding="utf-8-sig") as fh:
         w = csv.DictWriter(fh, cols)
         w.writeheader()
@@ -278,7 +307,9 @@ def main():
             w.writerow({"source": j["source"], "document": j["document"], "geometry": j["geometry"],
                         "card_width_px": j.get("card_width_px", ""), "label": j["label"], "role": j["role"],
                         "blur": j["blur"], "level": j["level"], "band": json.dumps(j["band"]) if j["band"] else "",
-                        "t": "" if j["t"] is None else round(j["t"], 3), "params": json.dumps(j.get("params", {})),
+                        "t": "" if j["t"] is None else round(j["t"], 3),
+                        "region": j.get("region", ""),
+                        "params": json.dumps(j.get("params", {}), ensure_ascii=False),
                         "output": j["out"] if not j["error"] else "", "error": j["error"]})
     bad = [j for j in done if j["error"]]
     print("\n%d written -> %s, %d failed%s" % (len(done) - len(bad), a.out_dir, len(bad),
