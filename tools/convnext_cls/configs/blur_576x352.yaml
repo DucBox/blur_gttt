@@ -21,7 +21,7 @@ split:                         # split.py (offline): <src>/<class>/** -> <data.r
   res_buckets: [1000]          # card width thresholds (px): the data has ~720 px and ~1450 px cards
   # blur type / level from the file name (non-sharp classes), e.g. ..._defocus_L2.png, focus_1_L1_max.png
   blur_regex: '(?P<blur>[a-z]+(?:_\d+)?)_L(?P<level>\d)'
-  link: symlink                # symlink | hardlink | copy
+  link: copy                   # copy (real files) | move (real files, empties src, no extra disk) | hardlink | symlink
 
 # Must be the same as the production pre-transform (idcard-quality-*-pre-transform):
 #   card RGB uint8 HWC -> permute CHW -> torchvision Resize((height, width), interpolation, antialias) -> float / 255

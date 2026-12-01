@@ -2,7 +2,7 @@
 """Offline train/val split of the cut cards, by identity and stratified, so val covers every kind of image.
 
 Input : cut_card.py outputs, one folder per class (names = data.classes):  <split.src>/<class>/**.png
-Output: <data.root>/{train,val}/<class>/<same relative path>   (symlinks by default, see split.link)
+Output: <data.root>/{train,val}/<class>/<same relative path>   (real copies by default, see split.link)
         <data.root>/split.csv           one row per image: split, class, identity, doc, resolution, blur, level
         <data.root>/split_report.txt    train / val counts per stratum
 
@@ -173,12 +173,16 @@ def materialize(items, val, src, out, link):
         rel = it["path"].relative_to(src)                 # <class>/...
         dst = out / split / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if link == "symlink":
-            os.symlink(it["path"].resolve(), dst)
+        if link == "copy":
+            shutil.copy2(it["path"], dst)
+        elif link == "move":
+            shutil.move(str(it["path"]), dst)
         elif link == "hardlink":
             os.link(it["path"], dst)
+        elif link == "symlink":
+            os.symlink(it["path"].resolve(), dst)
         else:
-            shutil.copy2(it["path"], dst)
+            raise SystemExit(f"split.link must be copy | move | hardlink | symlink, got {link!r}")
         it["split"], it["dst"] = split, dst
 
 
@@ -228,7 +232,7 @@ def main():
             if not args.overwrite:
                 raise SystemExit(f"{out / s} exists: use --overwrite to replace it")
             shutil.rmtree(out / s)
-    materialize(items, val, src, out, sc.get("link", "symlink"))
+    materialize(items, val, src, out, sc.get("link", "copy"))
     with open(out / "split.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["split", "class", "identity", "doc", "card_width", "res", "blur", "level", "src", "dst"])

@@ -40,7 +40,7 @@ Check `cut_card_log.csv` in each output folder for skipped images (`no_ocr_json`
 
 ## 3. Split train / val (offline)
 ```bash
-python split.py --config configs/blur_576x352.yaml          # split.src -> data.root/{train,val} (symlinks)
+python split.py --config configs/blur_576x352.yaml          # split.src -> data.root/{train,val} (real copies; split.link=move to save disk)
 ```
 By identity (`pair_<id>`: an original and its blurs never cross), stratified on class, document type, card
 resolution bucket, blur type, blur level and type x level (`split.stratify`), so val holds ~15% of each.
