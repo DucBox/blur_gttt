@@ -1,0 +1,57 @@
+# Blur classifier, ConvNeXt, input 576x352 (W x H).
+# Every script reads this file: train.py, predict.py, export_onnx.py, export_triton.py.
+# Any value can be overridden on the command line:  --set input.width=550 input.height=350 train.epochs=5
+
+model:
+  weights_dir: weights/convnext_nano.in12k_ft_in1k   # folder with model.safetensors + config.json
+  drop_path: 0.1
+
+data:
+  root: data/blur_cls          # <root>/train/<class>/..., optional <root>/val/<class>/...  (cards from cut_card.py)
+  # index order of the classes. Production post-processing reads softmax[1] as the blur score,
+  # so blur MUST stay at index 1.
+  classes: [sharp, blur]
+  val_ratio: 0.15              # used only when <root>/val does not exist
+  group_regex: 'pair_\d+'      # identity key in the path: an identity is never split between train and val
+
+# Must be the same as the production pre-transform (idcard-quality-*-pre-transform):
+#   card RGB uint8 HWC -> permute CHW -> torchvision Resize((height, width), interpolation, antialias) -> float / 255
+input:
+  height: 352
+  width: 576
+  interpolation: bilinear      # bilinear | bicubic | nearest
+  antialias: true
+
+augment:                       # applied to the card (uint8) before the resize, train only
+  jitter: 0.1                  # ColorJitter brightness/contrast/saturation strength (0 = off)
+  hflip: false                 # mirrored text: off
+
+train:
+  epochs: 30
+  batch_size: 32
+  lr: 1.0e-4
+  weight_decay: 0.05
+  warmup_epochs: 1.0
+  label_smoothing: 0.1
+  balance: true                # class-weighted loss (inverse frequency)
+  amp: bf16                    # bf16 | fp16 | off
+  workers: 8
+  patience: 0                  # early stop after N epochs without val macro-F1 improvement (0 = off)
+  seed: 42
+  out: runs/blur_nano_576x352
+
+post:
+  threshold: 0.5               # same as idcard-quality-blur-detection-post/1/config.yml
+
+export:                        # must match idcard-quality-blur-detection-infer/config.pbtxt
+  input_name: x
+  output_name: linear_1
+  batch_dim: false             # infer config has max_batch_size 0 and dims [3, H, W] -> no batch dim
+  opset: 17
+
+triton:                        # export_triton.py
+  pretransform_name: idcard-quality-blur-pre-transform   # new, blur-only (the old one is shared with illumination)
+  ensemble_name: blur-detection-end-to-end
+  pre_name: idcard-quality-blur-detection-pre
+  infer_name: idcard-quality-blur-detection-infer
+  post_name: idcard-quality-blur-detection-post

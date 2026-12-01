@@ -1,59 +1,59 @@
-# convnext_cls: fine-tune ConvNeXt for classification on an offline GPU server
+# convnext_cls: ConvNeXt blur classifier matching the production pipeline
 
-| File | Runs on | What it does |
-|---|---|---|
-| `download_weights.py` | machine with internet | downloads `model.safetensors` + `config.json` from `huggingface.co/timm/<model>` into `weights/<model>/` |
-| `train.py` | GPU server | fine-tunes; weights loaded from the local file (timm `pretrained_cfg_overlay=dict(file=...)`) |
-| `predict.py` | GPU server | runs `best.pt` on a folder and writes a CSV (with metrics if the folder has class sub-folders) |
-| `common.py` | – | shared code (letterbox, model creation, check that the weights really loaded) |
+The production blur check (Triton) runs:
+`cut-card` (perspective warp to `card_size` + rotate by `card_angle`) → BGR→RGB → pre-transform
+(`Resize((H, W), bilinear, antialias)` on uint8, `/255`) → TensorRT model (`x [3,H,W]` → `linear_1`, 2 logits)
+→ post (`softmax[1] > 0.5` = `card_too_blur`).
+Training reproduces each step exactly (`prod.py`; the pre-transform replica is bit-exact with the production
+TorchScript at 550x350).
 
-Packages: `torch`, `torchvision`, `timm>=0.9`, `safetensors`, `numpy`, `pillow` (and `tqdm`, optional).
-Only `huggingface_hub` is needed for the download step.
+| File | What it does |
+|---|---|
+| `configs/blur_576x352.yaml` | all settings (data, input size, augment, train, export). `blur_550x350.yaml` = current prod size |
+| `download_weights.py` | (machine with internet) timm weights → `weights/<model>/{model.safetensors,config.json}` |
+| `cut_card.py` | raw photos + OCR json → warped cards (PNG, lossless), same code as `idcard-quality-cut-card` |
+| `train.py` | fine-tunes; mean/std normalisation is inside the model (prod feeds `[0,1]`) |
+| `predict.py` | scores a folder of cards, or raw photos with `--ocr-root` (cut like prod first) |
+| `export_onnx.py` | checkpoint → ONNX (`x [3,H,W]` → `linear_1`) for TensorRT |
+| `export_triton.py` | blur-only pre-transform TorchScript + Triton configs for a new input size |
+| `prod.py`, `common.py`, `config.py` | production replicas, shared code, YAML config (`_base_`, `--set`) |
 
-## 1. Download the weights (machine with internet)
+Packages: `torch`, `torchvision`, `timm>=0.9`, `safetensors`, `opencv-python`, `pyyaml`, `numpy` (`tqdm` optional).
 
+## 1. Weights (machine with internet)
 ```bash
-pip install huggingface_hub
-python download_weights.py --out-dir weights
-# -> weights/convnext_nano.in12k_ft_in1k/{model.safetensors,config.json}
-#    weights/convnext_tiny.fb_in22k_ft_in1k/{model.safetensors,config.json}
+python download_weights.py --out-dir weights      # convnext_nano.in12k_ft_in1k + convnext_tiny.fb_in22k_ft_in1k
 ```
-You can also download the two files by hand from the "Files and versions" tab of the repo. Keep them in a folder
-named after the model. Then copy `weights/` together with this folder to the server.
+Default weights are Apache-2.0. ConvNeXt V2 (`convnextv2_*.fcmae_*`) is CC-BY-NC-4.0: experiments only.
 
-**License:** the default `convnext_*` weights are Apache-2.0. The ConvNeXt V2 weights (`convnextv2_*.fcmae_*`)
-are **CC-BY-NC-4.0, non-commercial**, so only use them for experiments.
-
-## 2. Data
-
-```
-data/blur_cls/
-  train/<class_a>/*.jpg   train/<class_b>/*.jpg ...
-  val/<class_a>/*.jpg     ...        # optional: without it, 15% of train is held out (stratified)
-```
-The class names are the folder names, sorted alphabetically.
-
-## 3. Train (GPU server)
-
+## 2. Cut the cards
+Images: raw photos (not warped), names containing `pair_<id>_<side>` (a prefix such as `CCCD_FRONT_CHIP__` or a
+blur suffix is fine). OCR: `<ocr-root>/pair_<id>/<side>_<name>.jpg.json`. Blurred images must keep the source
+geometry (no crop/resize) so the source `card_location` applies.
 ```bash
-python train.py --data data/blur_cls \
-    --weights-dir weights/convnext_nano.in12k_ft_in1k \
-    --img-size 448 288 --epochs 30 --batch-size 32 --balance \
-    --out runs/blur_nano_448
+B=build_blur_dataset
+python cut_card.py --src $B/synthetic_dataset/OK  --ocr-root $B/ocr_dataset --out data/blur_cls/train/sharp
+python cut_card.py --src $B/synthetic_dataset/NOK --ocr-root $B/ocr_dataset --out data/blur_cls/train/blur
 ```
-At startup the log must show `[weights] ...: N/N backbone tensors loaded`. If not, the script stops.
+Check `cut_card_log.csv` in each output folder for skipped images (`no_ocr_json`, `card_too_small`, ...).
 
-Outputs in `--out`: `best.pt` (best val macro-F1), `last.pt`, `history.csv`, `val_pred_best.csv`, `args.json`.
-
-Main options: `--img-size W H` (both multiples of 32, default 448 288, close to the ID card ratio),
-`--balance` (class-weighted loss), `--hflip`, `--patience N`, `--amp bf16|fp16|off`, `--lr` (default 1e-4).
-
-Preprocessing: images are rotated to landscape (`--no-landscape` turns this off), resized once with the aspect
-ratio kept and padded (letterbox). Augmentation is colour jitter plus a random position in the canvas only. There
-is no blur, downscale or JPEG augmentation, so the sharpness signal is left intact.
+## 3. Train
+```bash
+python train.py --config configs/blur_576x352.yaml
+python train.py --config configs/blur_576x352.yaml --set input.width=550 input.height=350 train.epochs=5
+```
+- Folders: `<data.root>/train/<class>/`, optional `val/`; without `val/` the split is by identity (`pair_<id>`).
+- `data.classes: [sharp, blur]`: blur must stay at index 1 (production reads `softmax[1]`).
+- The log must show `[weights] ...: N/N backbone tensors loaded`.
+- Outputs in `train.out`: `best.pt` (best val macro-F1), `last.pt`, `history.csv`, `val_pred_best.csv`, `config.yaml`.
 
 ## 4. Predict
-
 ```bash
-python predict.py --ckpt runs/blur_nano_448/best.pt --src data/blur_cls/test --out pred_test.csv
+python predict.py --ckpt runs/blur_nano_576x352/best.pt --src data/blur_cls/val --out pred_val.csv
+python predict.py --ckpt runs/blur_nano_576x352/best.pt --src /data/raw --ocr-root /data/ocr --out pred.csv
 ```
+
+## 5. Deploy (later)
+`export_onnx.py` → ONNX → `trtexec` → `model.plan`. A size other than 550x350 also needs `export_triton.py`:
+the existing pre-transform is shared with the illumination check and has 350x550 baked into its TorchScript,
+so a blur-only pre-transform is generated (see the `CHANGES.md` it writes).

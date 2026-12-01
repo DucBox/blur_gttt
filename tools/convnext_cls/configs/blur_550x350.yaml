@@ -1,0 +1,14 @@
+# Same as blur_576x352.yaml but at the CURRENT production size (550x350): the model can replace the
+# TensorRT engine without touching the shared illumination-and-blur pre-transform.
+# (550/350 are not multiples of 32: ConvNeXt still runs, a few pixels at the bottom/right edge are dropped.)
+_base_: blur_576x352.yaml
+
+input:
+  height: 350
+  width: 550
+
+train:
+  out: runs/blur_nano_550x350
+
+triton:
+  pretransform_name: idcard-quality-illumination-and-blur-pre-transform   # existing one, unchanged

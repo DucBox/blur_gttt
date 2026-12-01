@@ -1,93 +1,117 @@
 #!/usr/bin/env python3
-"""Fine-tune a timm ConvNeXt (offline weights) for image classification.
+"""Fine-tune a timm ConvNeXt (offline weights) as the production blur classifier.
 
-Data layout (one sub-folder per class, folder name = class name):
-    <data>/train/<class>/*.jpg
-    <data>/val/<class>/*.jpg          # optional: without it, --val-ratio of train is held out (stratified)
+Data: cards from cut_card.py, one folder per class (names = data.classes in the config):
+    <data.root>/train/<class>/**.png
+    <data.root>/val/<class>/**.png      # optional: without it, data.val_ratio of the identities is held out
 
-Weights: a folder with model.safetensors + config.json (from download_weights.py), passed as --weights-dir.
-
-Images are letterboxed to --img-size W H (aspect ratio kept, padded with the ImageNet mean), with no blur,
-downscale or JPEG augmentation, so the sharpness signal of the input is left intact. Train-time augmentation is
-colour jitter + a random position inside the letterbox canvas (+ optional flip).
+Input pipeline = production: card BGR -> RGB -> [train: colour jitter on uint8] -> ScriptTransform
+(Resize((H, W), bilinear, antialias) on the uint8 tensor, then /255). The ImageNet normalisation is part of
+the model (common.Normalized), so the exported engine takes exactly what the production pre-transform outputs.
 
 Usage:
-    python train.py --data data/blur_cls --weights-dir weights/convnext_nano.in12k_ft_in1k \\
-        --img-size 448 288 --epochs 30 --batch-size 32 --out runs/blur_nano_448
-Outputs in --out: best.pt (best val macro-F1), last.pt, history.csv, val_pred_best.csv, args.json.
+    python train.py --config configs/blur_576x352.yaml
+    python train.py --config configs/blur_576x352.yaml --set train.epochs=1 data.root=/data/blur_cls
+Outputs in train.out: best.pt (best val macro-F1), last.pt, history.csv, val_pred_best.csv, config.yaml.
 """
 
 import argparse
 import csv
-import json
 import math
 import random
+import re
 import time
 from collections import Counter
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 import torch.nn as nn
+import yaml
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms as T
 
-from common import build_pretrained, letterbox, list_images, load_image, norm_stats
+from common import build_pretrained, list_images
+from config import add_config_args, load_config
+from prod import card_to_rgb, pre_transform_from_cfg
 
 try:
     from tqdm import tqdm
-except ImportError:  # tqdm is optional
+except ImportError:
     def tqdm(x, **kw):
         return x
 
+cv2.setNumThreads(0)  # DataLoader workers already run in parallel
+
 
 # ---------------------------------------------------------------- data
-def scan_split(folder, classes=None):
-    folder = Path(folder)
-    if classes is None:
-        classes = sorted(d.name for d in folder.iterdir() if d.is_dir())
+def scan_split(folder, classes):
     items = []
     for ci, c in enumerate(classes):
-        if (folder / c).is_dir():
-            items += [(p, ci) for p in list_images(folder / c)]
-    return items, classes
+        d = Path(folder) / c
+        if not d.is_dir():
+            raise SystemExit(f"class folder missing: {d}")
+        items += [(p, ci) for p in list_images(d)]
+    return items
 
 
-def stratified_split(items, ratio, seed):
+def group_of(path, regex):
+    """Identity of an image: first match of `regex` in its path (e.g. pair_12345), else the file stem.
+    An original and its synthetic blurs (and front/back) must stay on the same side of the split."""
+    m = re.search(regex, str(path)) if regex else None
+    return m.group(0) if m else Path(path).stem
+
+
+def group_split(items, ratio, seed, regex):
+    """Hold out ~ratio of the identity groups, keeping the val class mix close to the train one."""
     rng = random.Random(seed)
-    by_cls = {}
+    groups = {}
     for it in items:
-        by_cls.setdefault(it[1], []).append(it)
-    tr, va = [], []
-    for lst in by_cls.values():
-        rng.shuffle(lst)
-        n = max(1, round(len(lst) * ratio))
-        va += lst[:n]
-        tr += lst[n:]
-    return tr, va
+        groups.setdefault(group_of(it[0], regex), []).append(it)
+    keys = sorted(groups)
+    rng.shuffle(keys)
+    total = Counter(y for _, y in items)
+    target = {c: n * ratio for c, n in total.items()}
+    got, va_keys = Counter(), set()
+    for k in keys:
+        cnt = Counter(y for _, y in groups[k])
+        if any(got[c] < target[c] for c in cnt) and all(got[c] + cnt[c] <= target[c] * 1.5 + 1 for c in cnt):
+            va_keys.add(k)
+            got.update(cnt)
+    tr = [it for k in keys if k not in va_keys for it in groups[k]]
+    va = [it for k in keys if k in va_keys for it in groups[k]]
+    return tr, va, len(groups), len(va_keys)
 
 
-class ImgDataset(Dataset):
-    def __init__(self, items, W, H, mean, std, train, hflip=False, landscape=True):
-        self.items, self.W, self.H, self.train, self.landscape = items, W, H, train, landscape
-        self.fill = tuple(int(round(m * 255)) for m in mean)
-        aug = []
-        if train:
-            aug.append(T.ColorJitter(brightness=0.25, contrast=0.25, saturation=0.2, hue=0.02))
-            if hflip:
-                aug.append(T.RandomHorizontalFlip())
-        self.aug = T.Compose(aug)
-        self.to_tensor = T.Compose([T.ToTensor(), T.Normalize(mean, std)])
+class CardDataset(Dataset):
+    def __init__(self, items, input_cfg, aug_cfg=None, train=False):
+        self.items, self.train = items, train
+        self.pre = pre_transform_from_cfg(input_cfg)
+        aug_cfg = aug_cfg or {}
+        j = float(aug_cfg.get("jitter", 0)) if train else 0.0
+        # brightness x contrast scale edge strength multiplicatively: keep it mild (0.25 each made ~14% of
+        # sharp cards lose >40% of their Laplacian energy, as much as a light blur)
+        self.jitter = T.ColorJitter(brightness=j, contrast=j, saturation=j) if j > 0 else None
+        self.hflip = train and bool(aug_cfg.get("hflip", False))
 
     def __len__(self):
         return len(self.items)
 
     def __getitem__(self, i):
         path, y = self.items[i]
-        img = load_image(path, self.landscape)
-        img = self.aug(img)
-        img = letterbox(img, self.W, self.H, self.fill, rand_offset=self.train)
-        return self.to_tensor(img), y, i
+        bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise RuntimeError(f"cannot read {path}")
+        img = torch.from_numpy(card_to_rgb(bgr))            # HWC uint8 RGB, = blur-detection-pre output
+        if self.jitter is not None or self.hflip:
+            chw = img.permute(2, 0, 1)
+            if self.jitter is not None:
+                chw = self.jitter(chw)
+            if self.hflip and random.random() < 0.5:
+                chw = chw.flip(-1)
+            img = chw.permute(1, 2, 0).contiguous()
+        return self.pre(img), y, i                          # = pre-transform output, float CHW [0, 1]
 
 
 # ---------------------------------------------------------------- metrics
@@ -100,25 +124,24 @@ def metrics(cm):
 
 
 @torch.no_grad()
-def evaluate(model, loader, n_cls, device, amp_dtype):
-    model.eval()
+def evaluate(net, loader, n_cls, device, amp_dtype):
+    net.eval()
     cm = np.zeros((n_cls, n_cls), dtype=np.int64)
-    loss_sum, n = 0.0, 0
-    rows = []
+    loss_sum, n, rows = 0.0, 0, []
     ce = nn.CrossEntropyLoss(reduction="sum")
     for x, y, idx in tqdm(loader, desc="val", leave=False):
         x = x.to(device, non_blocking=True).to(memory_format=torch.channels_last)
         y = y.to(device, non_blocking=True)
         with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-            logits = model(x)
+            logits = net(x)
         logits = logits.float()
         loss_sum += ce(logits, y).item()
         n += len(y)
         prob = logits.softmax(1).cpu().numpy()
         pred = prob.argmax(1)
-        for t, p in zip(y.cpu().numpy(), pred):
-            cm[t, p] += 1
-        rows += [(int(i), int(t), int(p), pr) for i, t, p, pr in zip(idx, y.cpu().numpy(), pred, prob)]
+        yt = y.cpu().numpy()
+        np.add.at(cm, (yt, pred), 1)
+        rows += [(int(i), int(t), int(p), pr) for i, t, p, pr in zip(idx, yt, pred, prob)]
     m = metrics(cm)
     m["loss"] = loss_sum / max(n, 1)
     return m, cm, rows
@@ -127,89 +150,76 @@ def evaluate(model, loader, n_cls, device, amp_dtype):
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", required=True, help="folder containing train/ (and optionally val/)")
-    ap.add_argument("--weights-dir", required=True, help="folder with model.safetensors + config.json")
-    ap.add_argument("--out", default="runs/convnext_cls")
-    ap.add_argument("--img-size", type=int, nargs=2, default=[448, 288], metavar=("W", "H"),
-                    help="input width height, both multiples of 32 (default 448 288 ~ ID card ratio)")
-    ap.add_argument("--epochs", type=int, default=30)
-    ap.add_argument("--batch-size", type=int, default=32)
-    ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--weight-decay", type=float, default=0.05)
-    ap.add_argument("--warmup-epochs", type=float, default=1.0)
-    ap.add_argument("--drop-path", type=float, default=0.1)
-    ap.add_argument("--label-smoothing", type=float, default=0.1)
-    ap.add_argument("--balance", action="store_true", help="class-weighted loss (inverse frequency)")
-    ap.add_argument("--hflip", action="store_true", help="random horizontal flip (off: mirrored text)")
-    ap.add_argument("--no-landscape", action="store_true", help="do not rotate portrait images to landscape")
-    ap.add_argument("--val-ratio", type=float, default=0.15, help="used only when <data>/val does not exist")
-    ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--amp", choices=["bf16", "fp16", "off"], default="bf16")
-    ap.add_argument("--patience", type=int, default=0, help="early stop after N epochs without improvement (0=off)")
-    ap.add_argument("--seed", type=int, default=42)
+    add_config_args(ap)
     args = ap.parse_args()
+    cfg = load_config(args.config, args.set)
+    dc, ic, tc = cfg["data"], cfg["input"], cfg["train"]
 
-    W, H = args.img_size
-    if W % 32 or H % 32:
-        raise SystemExit(f"--img-size {W} {H}: both must be multiples of 32")
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    out = Path(args.out)
+    random.seed(tc["seed"])
+    np.random.seed(tc["seed"])
+    torch.manual_seed(tc["seed"])
+    out = Path(tc["out"])
     out.mkdir(parents=True, exist_ok=True)
-    (out / "args.json").write_text(json.dumps(vars(args), indent=2))
+    (out / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
-    amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "off": None}[args.amp]
-    if device.type != "cuda" or (amp_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported()):
-        amp_dtype = torch.float16 if device.type == "cuda" and args.amp != "off" else None
-    print(f"[env] device={device} amp={amp_dtype}")
+    amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "off": None}[tc["amp"]]
+    if device.type != "cuda":
+        amp_dtype = None
+    elif amp_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        amp_dtype = torch.float16
+    print(f"[env] device={device} amp={amp_dtype} | input {ic['width']}x{ic['height']} "
+          f"{ic.get('interpolation', 'bilinear')} antialias={ic.get('antialias', True)}")
 
     # data
-    data = Path(args.data)
-    train_items, classes = scan_split(data / "train")
-    if (data / "val").is_dir():
-        val_items, _ = scan_split(data / "val", classes)
+    classes = list(dc["classes"])
+    root = Path(dc["root"])
+    train_items = scan_split(root / "train", classes)
+    regex = dc.get("group_regex")
+    if (root / "val").is_dir():
+        val_items = scan_split(root / "val", classes)
+        shared = {group_of(p, regex) for p, _ in val_items} & {group_of(p, regex) for p, _ in train_items}
+        if shared:
+            print(f"[data] WARNING: {len(shared)} identities in both train/ and val/ (e.g. {sorted(shared)[:3]})")
     else:
-        train_items, val_items = stratified_split(train_items, args.val_ratio, args.seed)
-        print(f"[data] no val/ folder: held out {args.val_ratio:.0%} of train")
+        train_items, val_items, n_g, n_vg = group_split(train_items, dc["val_ratio"], tc["seed"], regex)
+        print(f"[data] no val/ folder: held out {n_vg}/{n_g} identity groups (~{dc['val_ratio']:.0%})")
     n_cls = len(classes)
-    if n_cls < 2:
-        raise SystemExit(f"need >= 2 class folders in {data / 'train'}, found {classes}")
+    print(f"[data] class index: {dict(enumerate(classes))} (production post reads index 1 as the blur score)")
     for name, items in (("train", train_items), ("val", val_items)):
         cnt = Counter(y for _, y in items)
-        print(f"[data] {name}: {len(items)} images | " + ", ".join(f"{classes[c]}={cnt[c]}" for c in range(n_cls)))
+        print(f"[data] {name}: {len(items)} images | " + ", ".join(f"{i}:{classes[i]}={cnt[i]}" for i in range(n_cls)))
+    if not val_items:
+        raise SystemExit("empty validation set")
 
-    # model (way 1A)
-    model, model_name = build_pretrained(args.weights_dir, n_cls, args.drop_path)
-    mean, std = norm_stats(model)
-    model = model.to(device).to(memory_format=torch.channels_last)
+    # model
+    net, model_name = build_pretrained(cfg["model"]["weights_dir"], n_cls, cfg["model"].get("drop_path", 0.0))
+    net = net.to(device).to(memory_format=torch.channels_last)
 
-    landscape = not args.no_landscape
-    ds_tr = ImgDataset(train_items, W, H, mean, std, train=True, hflip=args.hflip, landscape=landscape)
-    ds_va = ImgDataset(val_items, W, H, mean, std, train=False, landscape=landscape)
-    dl_kw = dict(num_workers=args.workers, pin_memory=device.type == "cuda", persistent_workers=args.workers > 0)
-    dl_tr = DataLoader(ds_tr, args.batch_size, shuffle=True, drop_last=len(ds_tr) > args.batch_size, **dl_kw)
-    dl_va = DataLoader(ds_va, args.batch_size * 2, shuffle=False, **dl_kw)
+    ds_tr = CardDataset(train_items, ic, cfg.get("augment"), train=True)
+    ds_va = CardDataset(val_items, ic, train=False)
+    kw = dict(num_workers=tc["workers"], pin_memory=device.type == "cuda", persistent_workers=tc["workers"] > 0)
+    dl_tr = DataLoader(ds_tr, tc["batch_size"], shuffle=True, drop_last=len(ds_tr) > tc["batch_size"], **kw)
+    dl_va = DataLoader(ds_va, tc["batch_size"] * 2, shuffle=False, **kw)
 
     # loss / optim / schedule
     weight = None
-    if args.balance:
+    if tc.get("balance"):
         cnt = Counter(y for _, y in train_items)
         w = torch.tensor([len(train_items) / (n_cls * max(cnt[c], 1)) for c in range(n_cls)], dtype=torch.float)
         weight = w.to(device)
         print("[loss] class weights:", {classes[c]: round(float(w[c]), 3) for c in range(n_cls)})
-    crit = nn.CrossEntropyLoss(weight=weight, label_smoothing=args.label_smoothing)
+    crit = nn.CrossEntropyLoss(weight=weight, label_smoothing=tc["label_smoothing"])
 
     decay, no_decay = [], []
-    for n, p in model.named_parameters():
-        (no_decay if p.ndim <= 1 or n.endswith(".gamma") else decay).append(p)
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": args.weight_decay},
-                             {"params": no_decay, "weight_decay": 0.0}], lr=args.lr)
-    total = args.epochs * len(dl_tr)
-    warm = int(args.warmup_epochs * len(dl_tr))
+    for n_, p in net.named_parameters():
+        (no_decay if p.ndim <= 1 else decay).append(p)
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": tc["weight_decay"]},
+                             {"params": no_decay, "weight_decay": 0.0}], lr=tc["lr"])
+    total = tc["epochs"] * len(dl_tr)
+    warm = int(tc["warmup_epochs"] * len(dl_tr))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: (s + 1) / max(warm, 1) if s < warm
         else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(total - warm, 1))))
@@ -219,43 +229,45 @@ def main():
     except (AttributeError, TypeError):  # torch < 2.3
         scaler = torch.cuda.amp.GradScaler(enabled=use_scaler)
 
-    meta = dict(model_name=model_name, classes=classes, img_size=[W, H], mean=mean, std=std, landscape=landscape)
+    meta = dict(model_name=model_name, classes=classes, input=ic, mean=net.mean.flatten().tolist(),
+                std=net.std.flatten().tolist(), config=cfg)
     hist_f = open(out / "history.csv", "w", newline="")
     hist = csv.writer(hist_f)
     hist.writerow(["epoch", "train_loss", "val_loss", "val_acc", "val_macro_f1"]
-                  + [f"recall_{c}" for c in classes] + ["lr", "sec"])
+                  + [f"recall_{c}" for c in classes] + [f"precision_{c}" for c in classes] + ["lr", "sec"])
     best, bad = -1.0, 0
 
-    for ep in range(1, args.epochs + 1):
-        model.train()
+    for ep in range(1, tc["epochs"] + 1):
+        net.train()
         t0, loss_sum, n = time.time(), 0.0, 0
-        for x, y, _ in tqdm(dl_tr, desc=f"ep {ep}/{args.epochs}", leave=False):
+        for x, y, _ in tqdm(dl_tr, desc=f"ep {ep}/{tc['epochs']}", leave=False):
             x = x.to(device, non_blocking=True).to(memory_format=torch.channels_last)
             y = y.to(device, non_blocking=True)
             with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-                loss = crit(model(x).float(), y)
+                loss = crit(net(x).float(), y)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            nn.utils.clip_grad_norm_(net.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
             sched.step()
             loss_sum += loss.item() * len(y)
             n += len(y)
 
-        m, cm, rows = evaluate(model, dl_va, n_cls, device, amp_dtype)
+        m, cm, rows = evaluate(net, dl_va, n_cls, device, amp_dtype)
         sec = time.time() - t0
         lr = opt.param_groups[0]["lr"]
         hist.writerow([ep, f"{loss_sum / n:.4f}", f"{m['loss']:.4f}", f"{m['acc']:.4f}", f"{m['macro_f1']:.4f}"]
-                      + [f"{r:.4f}" for r in m["recall"]] + [f"{lr:.2e}", f"{sec:.0f}"])
+                      + [f"{r:.4f}" for r in m["recall"]] + [f"{r:.4f}" for r in m["precision"]]
+                      + [f"{lr:.2e}", f"{sec:.0f}"])
         hist_f.flush()
         rec = " ".join(f"{c}={r:.3f}" for c, r in zip(classes, m["recall"]))
         print(f"ep {ep:3d} | train_loss {loss_sum / n:.4f} | val_loss {m['loss']:.4f} acc {m['acc']:.4f} "
               f"F1 {m['macro_f1']:.4f} | recall {rec} | {sec:.0f}s")
 
-        ckpt = dict(meta, state_dict=model.state_dict(), epoch=ep, val=dict(acc=float(m["acc"]),
-                                                                              macro_f1=float(m["macro_f1"])))
+        ckpt = dict(meta, state_dict=net.state_dict(), epoch=ep,
+                    val=dict(acc=float(m["acc"]), macro_f1=float(m["macro_f1"])))
         torch.save(ckpt, out / "last.pt")
         if m["macro_f1"] > best:
             best, bad = m["macro_f1"], 0
@@ -270,7 +282,7 @@ def main():
                 print(f"           {c:>12s} {r.tolist()}")
         else:
             bad += 1
-            if args.patience and bad >= args.patience:
+            if tc.get("patience") and bad >= tc["patience"]:
                 print(f"[early stop] no improvement for {bad} epochs")
                 break
 
