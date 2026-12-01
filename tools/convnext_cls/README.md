@@ -27,6 +27,22 @@ python download_weights.py --out-dir weights      # convnext_nano.in12k_ft_in1k 
 ```
 Default weights are Apache-2.0. ConvNeXt V2 (`convnextv2_*.fcmae_*`) is CC-BY-NC-4.0: experiments only.
 
+## 2-3 in one command: build_data.py (recommended)
+Sharp raw photos -> blurred OK / NOK set (`tools/blur/blur_build_dataset.py`) -> production card cut (parallel)
+-> train / val split, with the manifest wired in automatically. Every run is a new version `<out-root>/v1`,
+`v2`, ... (`raw/`, `cards/`, `split/` = data.root, `run.json` = command + git commit):
+```bash
+python build_data.py --in-dir data/sharp_all --ocr-root data/export_4788/ocr --out-root data/blur_data \
+    --config configs/blur_576x352.yaml                      # -> data/blur_data/v<next>
+# redo one stage of an existing version, e.g. the split of v2 with other settings:
+python build_data.py --out-root data/blur_data --version v2 --config configs/blur_576x352.yaml \
+    --stages split --overwrite --set split.val_ratio=0.2
+python train.py --config configs/blur_576x352.yaml --set data.root=data/blur_data/v2/split
+```
+Options: `--shares`, `--mix`, `--blur-config` (blur build), `--seed`, `--workers`, `--clean-raw` (delete the
+blurred raw photos after the cut, keep `manifest.csv`). Logs: `vN/raw/manifest.csv`,
+`vN/cards/cut_card_log.csv`, `vN/split/split_report.txt`. Steps 2 and 3 below are the same, by hand.
+
 ## 2. Cut the cards
 Images: raw photos (not warped), names containing `pair_<id>_<side>` (a prefix such as `CCCD_FRONT_CHIP__` or a
 blur suffix is fine). OCR: `<ocr-root>/pair_<id>/<side>_<name>.jpg.json`. Blurred images must keep the source
