@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Offline train/val split of the cut cards, by identity and stratified, so val covers every kind of image.
+
+Input : cut_card.py outputs, one folder per class (names = data.classes):  <split.src>/<class>/**.png
+Output: <data.root>/{train,val}/<class>/<same relative path>   (symlinks by default, see split.link)
+        <data.root>/split.csv           one row per image: split, class, identity, doc, resolution, blur, level
+        <data.root>/split_report.txt    train / val counts per stratum
+
+Rules
+  - identity (data.group_regex, e.g. pair_<id>) is the unit: an original and all its blurred versions, front and
+    back, stay on the same side, so val never contains near-copies of train images.
+  - val gets ~split.val_ratio of the images AND of every stratum listed in split.stratify:
+        class       OK / NOK folder
+        doc         document type found in the path (split.doc_regex), e.g. CCCD_FRONT_CHIP
+        res         card width bucket (split.res_buckets), the data has ~720 px and ~1450 px cards
+        blur, level blur type / level parsed from the file name (split.blur_regex), 'none' for the sharp class
+        blur_level  blur x level
+  - phase 1 puts at least one identity of every stratum (present in >= 2 identities) into val,
+    phase 2 fills val up to the ratio, rarest strata first, choosing identities that fill missing strata
+    without overshooting others.
+
+Usage:
+    python split.py --config configs/blur_576x352.yaml
+    python split.py --config configs/blur_576x352.yaml --set split.val_ratio=0.2 --overwrite
+"""
+
+import argparse
+import csv
+import os
+import random
+import re
+import shutil
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from PIL import Image
+
+from common import list_images
+from config import add_config_args, load_config
+
+
+def group_of(path, regex):
+    m = re.search(regex, str(path)) if regex else None
+    return m.group(0) if m else Path(path).stem
+
+
+def res_label(width, buckets):
+    edges = sorted(int(b) for b in buckets)
+    lo = 0
+    for e in edges:
+        if width < e:
+            return f"{lo}-{e}px"
+        lo = e
+    return f">={lo}px"
+
+
+def describe(path, cls, neg_cls, sc, group_regex):
+    s = str(path)
+    m = re.search(sc["doc_regex"], s)
+    doc = m.group(0) if m else "unknown"
+    with Image.open(path) as im:          # reads the header only
+        w, h = im.size
+    width = max(w, h)
+    m = re.search(sc["blur_regex"], path.stem)
+    if m:
+        blur, level = m.group("blur"), m.group("level")
+    elif cls == neg_cls:
+        blur, level = "none", "0"
+    else:
+        blur, level = "unknown", "unknown"
+    return dict(group=group_of(path, group_regex), cls=cls, doc=doc, width=width,
+                res=res_label(width, sc["res_buckets"]), blur=blur, level=level, blur_level=f"{blur}_L{level}")
+
+
+def stratified_group_split(items, strata, ratio, seed, tolerance=0.25):
+    """items: list of dicts. Returns the set of identities put in val.
+    tolerance: phase 2 never lets a stratum exceed (1 + tolerance) x its val share (+1 image)."""
+    rng = random.Random(seed)
+    feats_of = defaultdict(Counter)                    # group -> Counter(feature -> images)
+    for it in items:
+        for s in strata:
+            feats_of[it["group"]][f"{s}={it['cls'] if s == 'class' else it[s]}"] += 1
+    total = Counter()
+    groups_with = defaultdict(set)
+    for g, c in feats_of.items():
+        total.update(c)
+        for f in c:
+            groups_with[f].add(g)
+    need = {f: ratio * n for f, n in total.items()}
+    n_img = Counter(it["group"] for it in items)
+    target = ratio * len(items)
+
+    val, got, n_val = set(), Counter(), 0
+    val_groups_with = Counter()                        # feature -> identities already in val
+    keys = sorted(feats_of)
+    rng.shuffle(keys)
+    rank = {g: i for i, g in enumerate(keys)}          # random tie-break
+
+    def allowed(g, cap=True):
+        for f, v in feats_of[g].items():
+            if len(groups_with[f]) - val_groups_with[f] < 2:      # keep >= 1 identity of every stratum in train
+                return False
+            if cap and got[f] + v > need[f] * (1 + tolerance) + 1:   # no stratum far above its val share
+                return False
+        return True
+
+    def gain(g):
+        sc = 0.0
+        for f, v in feats_of[g].items():
+            missing = max(need[f] - got[f], 0.0)
+            sc += min(v, missing) / total[f]                         # fills what val still lacks
+            sc -= (max(got[f] + v - need[f], 0.0) - max(got[f] - need[f], 0.0)) / total[f]  # overshoot
+        return sc
+
+    def add(g):
+        nonlocal n_val
+        val.add(g)
+        got.update(feats_of[g])
+        val_groups_with.update(feats_of[g].keys())
+        n_val += n_img[g]
+
+    # phase 1: coverage of every stratum that has >= 2 identities (one can go to val, one stays in train)
+    for f in sorted(total, key=lambda f: (len(groups_with[f]), f)):
+        if got[f] > 0 or len(groups_with[f]) < 2:
+            continue
+        cands = [g for g in groups_with[f] if g not in val and allowed(g, cap=False)]
+        if cands:
+            add(max(cands, key=lambda g: (gain(g), -rank[g])))
+
+    # phase 2: fill up to the ratio, identities holding rare strata first
+    order = sorted((g for g in keys if g not in val),
+                   key=lambda g: (min(len(groups_with[f]) for f in feats_of[g]), rank[g]))
+    for g in order:
+        if n_val >= target:
+            break
+        if allowed(g) and gain(g) > 0:
+            add(g)
+    return val
+
+
+def report(items, val, strata, ratio):
+    lines = []
+    tr_n = sum(1 for it in items if it["group"] not in val)
+    va_n = len(items) - tr_n
+    n_g = len({it["group"] for it in items})
+    lines.append(f"images: train {tr_n}  val {va_n} ({va_n / max(len(items), 1):.1%}, target {ratio:.0%}) | "
+                 f"identities: train {n_g - len(val)}  val {len(val)}")
+    warn = 0
+    for s in strata:
+        key = "cls" if s == "class" else s
+        tr, va = Counter(), Counter()
+        for it in items:
+            (va if it["group"] in val else tr)[it[key]] += 1
+        lines.append(f"\n[{s}]  {'value':<28s} {'train':>7s} {'val':>7s} {'val%':>6s}")
+        for v in sorted(set(tr) | set(va), key=str):
+            t, w = tr[v], va[v]
+            share = w / max(t + w, 1)
+            flag = ""
+            if w == 0:
+                flag = "  <-- NOT IN VAL"
+            elif t == 0:
+                flag = "  <-- NOT IN TRAIN"
+            elif abs(share - ratio) > ratio * 0.5:
+                flag = "  <-- off target"
+            warn += bool(flag)
+            lines.append(f"      {str(v):<28s} {t:7d} {w:7d} {share:6.1%}{flag}")
+    return "\n".join(lines), warn
+
+
+def materialize(items, val, src, out, link):
+    for it in items:
+        split = "val" if it["group"] in val else "train"
+        rel = it["path"].relative_to(src)                 # <class>/...
+        dst = out / split / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if link == "symlink":
+            os.symlink(it["path"].resolve(), dst)
+        elif link == "hardlink":
+            os.link(it["path"], dst)
+        else:
+            shutil.copy2(it["path"], dst)
+        it["split"], it["dst"] = split, dst
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_config_args(ap)
+    ap.add_argument("--overwrite", action="store_true", help="delete an existing <data.root>/train and /val first")
+    args = ap.parse_args()
+    cfg = load_config(args.config, args.set)
+    dc, sc = cfg["data"], cfg["split"]
+    classes = list(dc["classes"])
+    src, out = Path(sc["src"]), Path(dc["root"])
+    strata = list(sc["stratify"])
+
+    # scan
+    items = []
+    for cls in classes:
+        d = src / cls
+        if not d.is_dir():
+            raise SystemExit(f"class folder missing: {d}")
+        for p in list_images(d):
+            it = describe(p, cls, classes[0], sc, dc.get("group_regex"))
+            it["path"] = p
+            items.append(it)
+    if not items:
+        raise SystemExit(f"no images under {src}")
+    # an image whose path has no document type takes the one of the other images of its identity
+    doc_of = {}
+    for it in items:
+        if it["doc"] != "unknown":
+            doc_of.setdefault(it["group"], it["doc"])
+    for it in items:
+        if it["doc"] == "unknown" and it["group"] in doc_of:
+            it["doc"] = doc_of[it["group"]]
+    unk = [it for it in items if it["blur"] == "unknown"]
+    if unk:
+        print(f"[split] WARNING: blur type/level not parsed for {len(unk)} images of class {classes[1:]} "
+              f"(split.blur_regex), e.g. {[it['path'].name for it in unk[:3]]}")
+
+    val = stratified_group_split(items, strata, float(sc["val_ratio"]), int(cfg["train"]["seed"]))
+    text, warn = report(items, val, strata, float(sc["val_ratio"]))
+    print(text)
+
+    # write
+    for s in ("train", "val"):
+        if (out / s).exists():
+            if not args.overwrite:
+                raise SystemExit(f"{out / s} exists: use --overwrite to replace it")
+            shutil.rmtree(out / s)
+    materialize(items, val, src, out, sc.get("link", "symlink"))
+    with open(out / "split.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["split", "class", "identity", "doc", "card_width", "res", "blur", "level", "src", "dst"])
+        for it in items:
+            w.writerow([it["split"], it["cls"], it["group"], it["doc"], it["width"], it["res"], it["blur"],
+                        it["level"], it["path"], it["dst"]])
+    (out / "split_report.txt").write_text(text + "\n")
+    print(f"\n[split] {out}/train, {out}/val ({sc.get('link', 'symlink')}), split.csv, split_report.txt"
+          + (f" | {warn} strata flagged above" if warn else ""))
+
+
+if __name__ == "__main__":
+    main()

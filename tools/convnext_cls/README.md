@@ -12,6 +12,7 @@ TorchScript at 550x350).
 | `configs/blur_576x352.yaml` | all settings (data, input size, augment, train, export). `blur_550x350.yaml` = current prod size |
 | `download_weights.py` | (machine with internet) timm weights → `weights/<model>/{model.safetensors,config.json}` |
 | `cut_card.py` | raw photos + OCR json → warped cards (PNG, lossless), same code as `idcard-quality-cut-card` |
+| `split.py` | offline train/val split by identity, stratified (class, doc, resolution, blur type, level) |
 | `train.py` | fine-tunes; mean/std normalisation is inside the model (prod feeds `[0,1]`) |
 | `predict.py` | scores a folder of cards, or raw photos with `--ocr-root` (cut like prod first) |
 | `export_onnx.py` | checkpoint → ONNX (`x [3,H,W]` → `linear_1`) for TensorRT |
@@ -32,28 +33,36 @@ blur suffix is fine). OCR: `<ocr-root>/pair_<id>/<side>_<name>.jpg.json`. Blurre
 geometry (no crop/resize) so the source `card_location` applies.
 ```bash
 B=build_blur_dataset
-python cut_card.py --src $B/synthetic_dataset/OK  --ocr-root $B/ocr_dataset --out data/blur_cls/train/sharp
-python cut_card.py --src $B/synthetic_dataset/NOK --ocr-root $B/ocr_dataset --out data/blur_cls/train/blur
+python cut_card.py --src $B/synthetic_dataset/OK  --ocr-root $B/ocr_dataset --out data/blur_cards/sharp
+python cut_card.py --src $B/synthetic_dataset/NOK --ocr-root $B/ocr_dataset --out data/blur_cards/blur
 ```
 Check `cut_card_log.csv` in each output folder for skipped images (`no_ocr_json`, `card_too_small`, ...).
 
-## 3. Train
+## 3. Split train / val (offline)
+```bash
+python split.py --config configs/blur_576x352.yaml          # split.src -> data.root/{train,val} (symlinks)
+```
+By identity (`pair_<id>`: an original and its blurs never cross), stratified on class, document type, card
+resolution bucket, blur type, blur level and type x level (`split.stratify`), so val holds ~15% of each.
+Read `split_report.txt` (flags strata missing from val or far off target); `split.csv` lists every image.
+
+## 4. Train
 ```bash
 python train.py --config configs/blur_576x352.yaml
 python train.py --config configs/blur_576x352.yaml --set input.width=550 input.height=350 train.epochs=5
 ```
-- Folders: `<data.root>/train/<class>/`, optional `val/`; without `val/` the split is by identity (`pair_<id>`).
+- Needs `<data.root>/train/<class>/` and `<data.root>/val/<class>/` from split.py.
 - `data.classes: [sharp, blur]`: blur must stay at index 1 (production reads `softmax[1]`).
 - The log must show `[weights] ...: N/N backbone tensors loaded`.
 - Outputs in `train.out`: `best.pt` (best val macro-F1), `last.pt`, `history.csv`, `val_pred_best.csv`, `config.yaml`.
 
-## 4. Predict
+## 5. Predict
 ```bash
 python predict.py --ckpt runs/blur_nano_576x352/best.pt --src data/blur_cls/val --out pred_val.csv
 python predict.py --ckpt runs/blur_nano_576x352/best.pt --src /data/raw --ocr-root /data/ocr --out pred.csv
 ```
 
-## 5. Deploy (later)
+## 6. Deploy (later)
 `export_onnx.py` → ONNX → `trtexec` → `model.plan`. A size other than 550x350 also needs `export_triton.py`:
 the existing pre-transform is shared with the illumination check and has 350x550 baked into its TorchScript,
 so a blur-only pre-transform is generated (see the `CHANGES.md` it writes).

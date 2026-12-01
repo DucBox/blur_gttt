@@ -7,12 +7,21 @@ model:
   drop_path: 0.1
 
 data:
-  root: data/blur_cls          # <root>/train/<class>/..., optional <root>/val/<class>/...  (cards from cut_card.py)
+  root: data/blur_cls          # <root>/train/<class>/..., <root>/val/<class>/...  (written by split.py)
   # index order of the classes. Production post-processing reads softmax[1] as the blur score,
   # so blur MUST stay at index 1.
   classes: [sharp, blur]
-  val_ratio: 0.15              # used only when <root>/val does not exist
   group_regex: 'pair_\d+'      # identity key in the path: an identity is never split between train and val
+
+split:                         # split.py (offline): <src>/<class>/** -> <data.root>/{train,val}/<class>/**
+  src: data/blur_cards         # cut_card.py outputs
+  val_ratio: 0.15
+  stratify: [class, doc, res, blur, level, blur_level]
+  doc_regex: '(CCCD|CMND|CMQD|CC)_(FRONT|BACK)(_CHIP)?'
+  res_buckets: [1000]          # card width thresholds (px): the data has ~720 px and ~1450 px cards
+  # blur type / level from the file name (non-sharp classes), e.g. ..._defocus_L2.png, focus_1_L1_max.png
+  blur_regex: '(?P<blur>[a-z]+(?:_\d+)?)_L(?P<level>\d)'
+  link: symlink                # symlink | hardlink | copy
 
 # Must be the same as the production pre-transform (idcard-quality-*-pre-transform):
 #   card RGB uint8 HWC -> permute CHW -> torchvision Resize((height, width), interpolation, antialias) -> float / 255

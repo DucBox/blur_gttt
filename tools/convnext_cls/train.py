@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Fine-tune a timm ConvNeXt (offline weights) as the production blur classifier.
 
-Data: cards from cut_card.py, one folder per class (names = data.classes in the config):
+Data: cards from cut_card.py, split offline by split.py (identity-grouped, stratified), one folder per class
+(names = data.classes in the config):
     <data.root>/train/<class>/**.png
-    <data.root>/val/<class>/**.png      # optional: without it, data.val_ratio of the identities is held out
+    <data.root>/val/<class>/**.png
 
 Input pipeline = production: card BGR -> RGB -> [train: colour jitter on uint8] -> ScriptTransform
 (Resize((H, W), bilinear, antialias) on the uint8 tensor, then /255). The ImageNet normalisation is part of
@@ -61,27 +62,6 @@ def group_of(path, regex):
     An original and its synthetic blurs (and front/back) must stay on the same side of the split."""
     m = re.search(regex, str(path)) if regex else None
     return m.group(0) if m else Path(path).stem
-
-
-def group_split(items, ratio, seed, regex):
-    """Hold out ~ratio of the identity groups, keeping the val class mix close to the train one."""
-    rng = random.Random(seed)
-    groups = {}
-    for it in items:
-        groups.setdefault(group_of(it[0], regex), []).append(it)
-    keys = sorted(groups)
-    rng.shuffle(keys)
-    total = Counter(y for _, y in items)
-    target = {c: n * ratio for c, n in total.items()}
-    got, va_keys = Counter(), set()
-    for k in keys:
-        cnt = Counter(y for _, y in groups[k])
-        if any(got[c] < target[c] for c in cnt) and all(got[c] + cnt[c] <= target[c] * 1.5 + 1 for c in cnt):
-            va_keys.add(k)
-            got.update(cnt)
-    tr = [it for k in keys if k not in va_keys for it in groups[k]]
-    va = [it for k in keys if k in va_keys for it in groups[k]]
-    return tr, va, len(groups), len(va_keys)
 
 
 class CardDataset(Dataset):
@@ -176,16 +156,14 @@ def main():
     # data
     classes = list(dc["classes"])
     root = Path(dc["root"])
+    if not (root / "train").is_dir() or not (root / "val").is_dir():
+        raise SystemExit(f"{root}/train and {root}/val are required: run split.py first")
     train_items = scan_split(root / "train", classes)
+    val_items = scan_split(root / "val", classes)
     regex = dc.get("group_regex")
-    if (root / "val").is_dir():
-        val_items = scan_split(root / "val", classes)
-        shared = {group_of(p, regex) for p, _ in val_items} & {group_of(p, regex) for p, _ in train_items}
-        if shared:
-            print(f"[data] WARNING: {len(shared)} identities in both train/ and val/ (e.g. {sorted(shared)[:3]})")
-    else:
-        train_items, val_items, n_g, n_vg = group_split(train_items, dc["val_ratio"], tc["seed"], regex)
-        print(f"[data] no val/ folder: held out {n_vg}/{n_g} identity groups (~{dc['val_ratio']:.0%})")
+    shared = {group_of(p, regex) for p, _ in val_items} & {group_of(p, regex) for p, _ in train_items}
+    if shared:
+        print(f"[data] WARNING: {len(shared)} identities in both train/ and val/ (e.g. {sorted(shared)[:3]})")
     n_cls = len(classes)
     print(f"[data] class index: {dict(enumerate(classes))} (production post reads index 1 as the blur score)")
     for name, items in (("train", train_items), ("val", val_items)):
