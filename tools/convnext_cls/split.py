@@ -271,6 +271,18 @@ def main():
     for it in items:
         if it["doc"] == "unknown" and it["group"] in doc_of:
             it["doc"] = doc_of[it["group"]]
+    # drop images by metadata, e.g. split.exclude: {blur: [focus]} (needs split.meta for blur / role / level / tbin)
+    for field, values in (sc.get("exclude") or {}).items():
+        values = {str(v) for v in (values if isinstance(values, (list, tuple)) else [values])}
+        if items and field not in items[0]:
+            raise SystemExit(f"split.exclude: unknown field {field!r} (use one of {sorted(items[0])})")
+        before = len(items)
+        items = [it for it in items if str(it[field]) not in values]
+        print(f"[split] exclude {field} in {sorted(values)}: {before - len(items)} images dropped, {len(items)} kept")
+        if field in ("blur", "role", "level", "tbin") and meta is None and before == len(items):
+            print("[split] WARNING: nothing dropped - this field comes from split.meta, which is not set")
+    if not items:
+        raise SystemExit("split.exclude removed every image")
     unk = [it for it in items if it["blur"] == "unknown"]
     if unk:
         src_txt = "not in split.meta" if meta is not None else "not parsed by split.blur_regex (set split.meta)"

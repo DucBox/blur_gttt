@@ -22,6 +22,8 @@ split:                         # split.py (offline): <src>/<class>/** -> <data.r
   # each level is a band of strengths: manifest t = position inside it (0 lightest .. 1 heaviest), cut in t_bins
   # equal bins so val also holds the borderline images at both ends of every band (needs meta)
   t_bins: 3
+  # drop images from train AND val by metadata, e.g. {blur: [focus]} (regional wrong-focus blur), {role: [L3]}
+  exclude: {}
   stratify: [class, doc, res, role, blur, level, blur_level, tbin, level_tbin, blur_level_tbin]
   doc_regex: '(CCCD|CMND|CMQD|CC)_(FRONT|BACK)(_CHIP)?'
   res_buckets: [1000]          # card width thresholds (px): the data has ~720 px and ~1450 px cards
