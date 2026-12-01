@@ -130,11 +130,12 @@ def stratified_group_split(items, strata, ratio, seed, tolerance=0.25):
         return True
 
     def gain(g):
+        # decrease of sum_f ((need_f - got_f) / need_f)^2 if g goes to val: favours the strata that are the most
+        # behind relative to their own share, and is negative once a stratum would overshoot
         sc = 0.0
         for f, v in feats_of[g].items():
-            missing = max(need[f] - got[f], 0.0)
-            sc += min(v, missing) / total[f]                         # fills what val still lacks
-            sc -= (max(got[f] + v - need[f], 0.0) - max(got[f] - need[f], 0.0)) / total[f]  # overshoot
+            d = need[f] - got[f]
+            sc += (d * d - (d - v) * (d - v)) / (need[f] * need[f])
         return sc
 
     def add(g):
@@ -152,14 +153,24 @@ def stratified_group_split(items, strata, ratio, seed, tolerance=0.25):
         if cands:
             add(max(cands, key=lambda g: (gain(g), -rank[g])))
 
-    # phase 2: fill up to the ratio, identities holding rare strata first
-    order = sorted((g for g in keys if g not in val),
-                   key=lambda g: (min(len(groups_with[f]) for f in feats_of[g]), rank[g]))
-    for g in order:
-        if n_val >= target:
+    # phase 2: greedy fill up to the ratio - each step takes the identity with the largest gain.
+    # Identities with the same strata signature are interchangeable, so the gain is computed once per signature
+    # and a random identity of the best signature is taken.
+    by_sig = defaultdict(list)
+    for g in keys:                                     # shuffled order -> random pick within a signature
+        if g not in val:
+            by_sig[tuple(sorted(feats_of[g].items()))].append(g)
+    while n_val < target:
+        best, best_gain = None, 0.0
+        for sig, gl in by_sig.items():
+            if not gl or not allowed(gl[-1]):
+                continue
+            gn = gain(gl[-1])
+            if gn > best_gain:
+                best, best_gain = sig, gn
+        if best is None:
             break
-        if allowed(g) and gain(g) > 0:
-            add(g)
+        add(by_sig[best].pop())
     return val
 
 
