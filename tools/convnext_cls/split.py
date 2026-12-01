@@ -17,6 +17,9 @@ Rules
         blur, level blur type / level from split.meta (manifest.csv of tools/blur/blur_build_dataset.py) or,
                     without it, parsed from the file name (split.blur_regex) with 'none' for the sharp class
         blur_level  blur x level
+        tbin        position inside the level's band (manifest t, split.t_bins equal bins: t0 = lightest end ...
+                    heaviest end), so val also holds the borderline images at both ends of every band
+        level_tbin, blur_level_tbin   level x position, blur x level x position
   - phase 1 puts at least one identity of every stratum (present in >= 2 identities) into val,
     phase 2 fills val up to the ratio, rarest strata first, choosing identities that fill missing strata
     without overshooting others.
@@ -57,7 +60,8 @@ def res_label(width, buckets):
 
 
 def load_meta(path):
-    """manifest.csv of tools/blur/blur_build_dataset.py -> {file stem: (role, blur, level)}.
+    """manifest.csv of tools/blur/blur_build_dataset.py -> {file stem: (role, blur, level, t)}.
+    t = position inside the level's band (0 = lightest end, 1 = heaviest end), None for originals.
     The cut cards keep the stem of the augmented image (only the extension changes), so the stem is the key."""
     meta, dup = {}, 0
     with open(path, newline="", encoding="utf-8-sig") as f:
@@ -69,7 +73,11 @@ def load_meta(path):
             role = r.get("role") or "unknown"
             blur = r.get("blur") or ("none" if role == "orig" else "unknown")
             level = r.get("level") or ("0" if role == "orig" else "unknown")
-            meta[stem] = (role, blur, level)
+            try:
+                t = float(r["t"]) if r.get("t") not in (None, "") else None
+            except ValueError:
+                t = None
+            meta[stem] = (role, blur, level, t)
     if dup:
         print(f"[split] WARNING: {dup} duplicated file stems in {path}, the last row wins")
     return meta
@@ -82,10 +90,10 @@ def describe(path, cls, neg_cls, sc, group_regex, meta=None):
     with Image.open(path) as im:          # reads the header only
         w, h = im.size
     width = max(w, h)
-    role = "n/a"
+    role, t = "n/a", None
     m = re.search(sc["blur_regex"], path.stem)
     if meta is not None and path.stem in meta:
-        role, blur, level = meta[path.stem]
+        role, blur, level, t = meta[path.stem]
     elif m:
         blur, level = m.group("blur"), m.group("level")
     elif cls == neg_cls and meta is None:
@@ -93,8 +101,15 @@ def describe(path, cls, neg_cls, sc, group_regex, meta=None):
     else:
         blur, level = "unknown", "unknown"
     lv = level if level.startswith("L") or level == "unknown" else f"L{level}"
+    # position inside the band, in t_bins equal bins: t0 = lightest end ... t{n-1} = heaviest end
+    n_bins = int(sc.get("t_bins", 3))
+    if t is not None:
+        tbin = f"t{min(int(t * n_bins), n_bins - 1)}"
+    else:
+        tbin = "none" if blur == "none" else "n/a"
     return dict(group=group_of(path, group_regex), cls=cls, doc=doc, width=width, role=role,
-                res=res_label(width, sc["res_buckets"]), blur=blur, level=level, blur_level=f"{blur}_{lv}")
+                res=res_label(width, sc["res_buckets"]), blur=blur, level=level, blur_level=f"{blur}_{lv}",
+                t=t, tbin=tbin, level_tbin=f"{lv}_{tbin}", blur_level_tbin=f"{blur}_{lv}_{tbin}")
 
 
 def stratified_group_split(items, strata, ratio, seed, tolerance=0.25):
@@ -165,7 +180,7 @@ def stratified_group_split(items, strata, ratio, seed, tolerance=0.25):
         for sig, gl in by_sig.items():
             if not gl or not allowed(gl[-1]):
                 continue
-            gn = gain(gl[-1])
+            gn = gain(gl[-1]) / n_img[gl[-1]]          # per image: no preference for identities with many images
             if gn > best_gain:
                 best, best_gain = sig, gn
         if best is None:
@@ -275,10 +290,12 @@ def main():
     materialize(items, val, src, out, sc.get("link", "copy"))
     with open(out / "split.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["split", "class", "identity", "doc", "card_width", "res", "role", "blur", "level", "src", "dst"])
+        w.writerow(["split", "class", "identity", "doc", "card_width", "res", "role", "blur", "level", "t", "tbin",
+                    "src", "dst"])
         for it in items:
             w.writerow([it["split"], it["cls"], it["group"], it["doc"], it["width"], it["res"], it["role"],
-                        it["blur"], it["level"], it["path"], it["dst"]])
+                        it["blur"], it["level"], "" if it["t"] is None else round(it["t"], 3), it["tbin"],
+                        it["path"], it["dst"]])
     (out / "split_report.txt").write_text(text + "\n")
     print(f"\n[split] {out}/train, {out}/val ({sc.get('link', 'copy')}), split.csv, split_report.txt"
           + (f" | {warn} strata flagged above" if warn else ""))
