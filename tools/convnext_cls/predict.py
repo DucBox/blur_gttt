@@ -114,7 +114,9 @@ def main():
         tp = np.diag(cm).astype(float)
         rec, prec = tp / np.maximum(cm.sum(1), 1), tp / np.maximum(cm.sum(0), 1)
         f1 = 2 * prec * rec / np.maximum(prec + rec, 1e-12)
-        print(f"[eval] threshold {thr} | acc {tp.sum() / cm.sum():.4f} | macro-F1 {f1.mean():.4f}")
+        present = cm.sum(1) > 0                         # a class with no image would drag macro-F1 down for nothing
+        note = "" if present.all() else f" (over {[c for c, p in zip(classes, present) if p]} only)"
+        print(f"[eval] threshold {thr} | acc {tp.sum() / cm.sum():.4f} | macro-F1 {f1[present].mean():.4f}{note}")
         for c, r, pc, rc in zip(classes, cm, prec, rec):
             print(f"  {c:>12s} {r.tolist()}  precision {pc:.3f} recall {rc:.3f}")
 

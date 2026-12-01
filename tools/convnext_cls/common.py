@@ -58,7 +58,10 @@ def read_card_rgb(path, ocr_root=None):
         if bgr is None:
             return None, "unreadable"
         return card_to_rgb(bgr), ""
-    js = find_ocr_json(path, ocr_root)
+    try:
+        js = find_ocr_json(path, ocr_root)
+    except LookupError:
+        return None, "ocr_ambiguous"
     if js is None:
         return None, "no_ocr_json"
     card, err, _ = cut_card(Path(path).read_bytes(), json.loads(js.read_text()))
