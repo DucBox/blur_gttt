@@ -134,8 +134,23 @@ REGIONS = {
 REGION_LEVELS = {"L1": (0.0018, 0.0030), "L2": (0.0037, 0.0054), "L3": (0.0060, 0.0080)}
 HEAVY_FACTOR = 1.3               # regions holding the MRZ: radius x this
 REGION_MARGIN = 0.015            # cluster = boxes grown by this (card widths)
-REGION_SPREAD = (0.08, 0.18)     # width of the fade-out around the cluster (card widths)
-REGION_BASE = (0.2, 0.4)         # base blur everywhere = this x cluster radius (nothing perfectly sharp)
+# 2026-12-01 v2: a real out-of-focus area never sits next to a perfectly sharp one: the whole card is soft and the
+# region is the blurriest part, with a long gradient. Calibrated on 85 real blurry cards (tap_anh_do_net + 20
+# production false accepts; analysis spatial_real): cell sharpness of the sharper half / blurrier half is
+# median 1.2-1.3, p90 1.5-1.7, max ~2.3 and NO card has one half sharp; the old bands (base 0.2-0.4) gave p90 3.6
+# and up to 35x. No 'contrast' draws. Base <= 0.75 so the region is always visibly blurrier than the rest
+# (>= 1.33x: a real sharp -> blurry gradient, never a near-uniform blur, which the uniform causes already cover).
+REGION_SPREAD = (0.15, 0.40)     # width of the fade-out around the cluster (card widths)
+REGION_BASE = (0.50, 0.75)       # base blur everywhere = this x cluster radius
+REGION_BASE_CONTRAST = (0.35, 0.55)   # 'contrast' draws (sharper elsewhere), off by default
+REGION_CONTRAST_SHARE = 0.0
+REGION_TILT = (0.0, 0.35)        # + a linear ramp across the card (random direction), amplitude x cluster radius
+REGION_MAX = 1.15                # radius nowhere above this x cluster radius
+# Hand shake / motion during the exposure blurs the whole card the same way, on top of the regional defocus.
+# Severity adds in quadrature: at band position t, defocus = band_r(t) x cos(a), shake = band_len(t) x sin(a).
+COMBO_PROB = 0.4
+COMBO_KINDS = {"shake": 0.6, "motion": 0.4}
+COMBO_ANGLE = (20.0, 55.0)       # degrees: 0 = pure defocus, 90 = pure shake
 REGION_WOBBLE = 0.35             # edge wobble: distance perturbed by up to this x spread (low-frequency noise)
 REGION_CORE_VAR = 0.10           # radius inside the cluster varies by +- this share
 REGION_JITTER = 0.03             # training: boxes shifted by up to this (card size share)
@@ -174,19 +189,35 @@ def scale_box(box, area):
     return (max(0.0, cu - hw), max(0.0, cv - hh), min(1.0, cu + hw), min(1.0, cv + hh))
 
 
-def region_config(rng, doc, region, level, t=None, spread=None, base=None, jitter=None, seed=None, area=None):
+def region_config(rng, doc, region, level, t=None, spread=None, base=None, jitter=None, seed=None, area=None,
+                  tilt=None, combo=None):
+    """combo: None = random (COMBO_PROB), False = defocus only, or a kind ('shake' / 'motion')."""
     title, boxes, heavy = REGIONS[doc][region]
     lo, hi = REGION_LEVELS[level]
     t = float(rng.uniform()) if t is None else t
     target = (lo + t * (hi - lo)) * (HEAVY_FACTOR if heavy else 1.0)
+    if combo is None:
+        combo = (str(rng.choice(list(COMBO_KINDS), p=np.array(list(COMBO_KINDS.values())) / sum(COMBO_KINDS.values())))
+                 if rng.uniform() < COMBO_PROB else False)
+    combo_cfg = None
+    if combo:
+        a = np.radians(rng.uniform(*COMBO_ANGLE))
+        target *= float(np.cos(a))
+        combo_cfg = {"kind": combo, "frac": float(np.sin(a)), "angle_deg": float(np.degrees(a))}
     spread = float(rng.uniform(*REGION_SPREAD)) if spread is None else spread
-    base = float(rng.uniform(*REGION_BASE)) if base is None else base
+    style = "soft"
+    if base is None:
+        style = "contrast" if rng.uniform() < REGION_CONTRAST_SHARE else "soft"
+        base = float(rng.uniform(*(REGION_BASE_CONTRAST if style == "contrast" else REGION_BASE)))
+    tilt = float(rng.uniform(*REGION_TILT)) if tilt is None else tilt
+    tilt_dir = float(rng.uniform(0, 2 * np.pi))
     jitter = REGION_JITTER if jitter is None else jitter
     area = float(rng.uniform(*REGION_AREA)) if area is None else area
     du, dv = rng.uniform(-jitter, jitter, size=2) if jitter else (0.0, 0.0)
     boxes = [scale_box((u0 + du, v0 + dv, u1 + du, v1 + dv), area) for u0, v0, u1, v1 in boxes]
     return {"mode": "region", "doc": doc, "region": region, "boxes": boxes, "heavy": heavy, "level": level, "t": t,
-            "target": target, "r0": base * target, "spread": spread, "area": area,
+            "target": target, "r0": base * target, "base": base, "style": style, "spread": spread, "area": area,
+            "tilt": tilt, "tilt_dir": tilt_dir, "combo": combo_cfg,
             "seed": int(rng.integers(1 << 30)) if seed is None else seed}
 
 
@@ -200,10 +231,18 @@ def region_radius(cfg, u, v, aspect):
         db = np.hypot(dx, dy)
         d = db if d is None else np.minimum(d, db)
     sp = cfg["spread"]
-    d = np.maximum(d + REGION_WOBBLE * sp * _noise(cfg["seed"], u, v), 0)            # wobbly, organic edge
+    # wobbly, organic edge OUTSIDE the cluster only (ramps in over the first quarter of the fade), so the inside of
+    # the cluster always gets the full level radius
+    d = np.maximum(d + REGION_WOBBLE * sp * _noise(cfg["seed"], u, v) * np.clip(d / (0.25 * sp), 0, 1), 0)
     fall = np.where(d < sp, 0.5 * (1 + np.cos(np.pi * np.clip(d / sp, 0, 1))), 0.0)   # 1 -> 0, smooth cosine
-    core = cfg["target"] * (1 + REGION_CORE_VAR * _noise(cfg["seed"] + 1, u, v))
-    return cfg["r0"] + (core - cfg["r0"]) * fall
+    core = cfg["target"] * (1 + REGION_CORE_VAR * 0.5 * (1 + _noise(cfg["seed"] + 1, u, v)))   # target .. +10 %
+    base = np.full(np.broadcast(u, v).shape, cfg["r0"])
+    if cfg.get("tilt"):                  # whole-card ramp on the base blur: one side of the card a bit blurrier
+        th = cfg["tilt_dir"]
+        ramp = (u - 0.5) * np.cos(th) + (v - 0.5) / aspect * np.sin(th)
+        base = np.minimum(base + cfg["tilt"] * cfg["target"] * ramp, cfg["target"])
+    r = base + (core - base) * fall
+    return np.clip(r, 0.1 * cfg["target"], REGION_MAX * cfg["target"])
 
 
 def growth(cfg, u, v, aspect):

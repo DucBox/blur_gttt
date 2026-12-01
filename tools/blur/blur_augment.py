@@ -121,7 +121,9 @@ FOCUS_KEYS = {"edge_share": "FOCUS_EDGE_SHARE", "edge_in": "FOCUS_EDGE_IN", "min
 # region mode settings (globals of local_blur.py)
 REGION_KEYS = {"heavy_factor": "HEAVY_FACTOR", "spread": "REGION_SPREAD", "base": "REGION_BASE",
                "wobble": "REGION_WOBBLE", "core_var": "REGION_CORE_VAR", "jitter": "REGION_JITTER",
-               "area": "REGION_AREA", "half_share": "REGION_HALF_SHARE"}
+               "area": "REGION_AREA", "half_share": "REGION_HALF_SHARE", "base_contrast": "REGION_BASE_CONTRAST",
+               "contrast_share": "REGION_CONTRAST_SHARE", "tilt": "REGION_TILT", "max": "REGION_MAX",
+               "combo_prob": "COMBO_PROB", "combo_kinds": "COMBO_KINDS", "combo_angle": "COMBO_ANGLE"}
 
 
 def current_config():
@@ -311,6 +313,26 @@ def apply_blur(kind, img, v, cw, shared):
         out = A.GaussNoise(var_limit=(n * n, n * n), per_channel=False, p=1.0)(image=out)["image"]
         return out, {"length_px": round(L, 1), "angle_deg": round(shared["angle"], 1), "noise_sigma": round(n, 2)}
     raise ValueError(kind)
+
+
+def region_blur(img, info, cfg, rng):
+    """Regional defocus (local_blur.region_config) on the raw photo, then the uniform shake / motion of cfg['combo']
+    (same band position t and level, scaled by its share). -> (image, params)."""
+    _, cw, _ = card_geometry(info)
+    out, _ = lb.dof_blur(img, info, cfg)
+    prm = {"region": cfg["region"], "style": cfg["style"], "heavy": cfg["heavy"], "r_frac": round(cfg["target"], 5),
+           "r_px": round(cfg["target"] * cw, 2), "base": round(cfg["base"], 3), "spread": round(cfg["spread"], 3),
+           "area": round(cfg["area"], 3), "tilt": round(cfg["tilt"], 3), "seed": cfg["seed"],
+           "boxes": [[round(x, 3) for x in b] for b in cfg["boxes"]]}
+    c = cfg.get("combo")
+    if c:
+        v = draw(dict(CARD_LEVELS[c["kind"]])[cfg["level"]], cfg["t"])
+        v = {"len": v["len"] * c["frac"]}
+        seed = int(rng.integers(1 << 30))
+        shared = {"angle": float(rng.uniform(0, 180)), "seed": seed, "path": shake_path(np.random.default_rng(seed))}
+        out, p2 = apply_blur(c["kind"], out, v, cw, shared)
+        prm["combo"] = {"kind": c["kind"], "frac": round(c["frac"], 3), **p2}
+    return out, prm
 
 
 def spatial_defocus(img, tmap, rmax, n_layers=7):

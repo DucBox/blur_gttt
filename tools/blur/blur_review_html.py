@@ -80,6 +80,10 @@ img { width:100%; height:auto; display:block; border-radius:6px; background:var(
 .dotkey { display:inline-block; width:11px; height:11px; border-width:2px; vertical-align:-1px; box-shadow:0 0 0 1px #e34948; }
 .fline { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; overflow:visible; }
 .hidden { display:none !important; }
+#lb { display:none; position:fixed; inset:0; background:rgba(0,0,0,.9); z-index:50; cursor:zoom-out;
+      flex-direction:column; align-items:center; justify-content:center; gap:8px; color:#eee; font-size:13px; }
+#lb.on { display:flex; }
+#lb img { width:auto; max-width:97vw; max-height:90vh; border-radius:0; cursor:zoom-out; background:none; }
 @media (max-width:760px) {
   .layout { grid-template-columns:1fr; }
   aside { position:static; height:auto; display:flex; gap:8px; padding:10px 16px; border-right:none; border-bottom:1px solid var(--line); }
@@ -108,6 +112,7 @@ img { width:100%; height:auto; display:block; border-radius:6px; background:var(
 </main>
 </div>
 </div>
+<div id="lb"><img id="lbi" alt=""><div id="lbc"></div><div style="opacity:.6">bấm bất kỳ đâu hoặc Esc để đóng</div></div>
 <script>
 const DESC = __DESC__;
 const ORDER = __ORDER__;
@@ -151,7 +156,18 @@ function apply() {
 sides.forEach(s => s.addEventListener('click', () => { mode = s.dataset.mode; history.replaceState(null, '', '#' + mode); refresh(); window.scrollTo(0, 0); }));
 tabs.forEach(t => t.addEventListener('click', () => { doc = t.dataset.doc; refresh(); window.scrollTo(0, 0); }));
 Object.values(f).forEach(s => s.addEventListener('change', apply));
-document.addEventListener('click', e => { if (e.target.tagName === 'IMG') window.open(e.target.src, '_blank'); });
+// click an image: enlarge it in the page (click anywhere / Esc closes)
+const lb = document.getElementById('lb');
+document.addEventListener('click', e => {
+  if (lb.classList.contains('on')) { lb.classList.remove('on'); return; }
+  if (e.target.tagName === 'IMG') {
+    document.getElementById('lbi').src = e.target.src;
+    const cell = e.target.closest('.cell'), cap = cell && cell.querySelector('.cap');
+    document.getElementById('lbc').textContent = cap ? cap.textContent : '';
+    lb.classList.add('on');
+  }
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') lb.classList.remove('on'); });
 // place each focus-point dot at its pixel position, scaled to the displayed image
 // sharp band line: SVG in the image's own pixel space
 document.querySelectorAll('.fline').forEach(s => {

@@ -54,7 +54,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blur_augment import (BUILD_MIX, BUILD_SHARES, CARD_LEVELS, FOCUS_LEVELS, apply_blur,  # noqa: E402
-                          apply_config, card_geometry, current_config, draw, dump_config, focus_blur, focus_config, level_class,
+                          apply_config, card_geometry, current_config, draw, dump_config, focus_blur, focus_config, level_class, region_blur,
                           load_config, shake_path)
 import local_blur as lb  # noqa: E402
 
@@ -190,11 +190,7 @@ def render(job):
             if job["blur"] == "region":
                 doc = job["document"]
                 cfg = lb.region_config(rng, doc, job["region"], job["level"], t=job["t"])
-                out, _ = lb.dof_blur(img, info, cfg)
-                prm = {"region": cfg["region"], "heavy": cfg["heavy"], "r_frac": round(cfg["target"], 5),
-                       "r0_frac": round(cfg["r0"], 5), "r_px": round(cfg["target"] * cw, 2),
-                       "spread": round(cfg["spread"], 3), "area": round(cfg["area"], 3), "seed": cfg["seed"],
-                       "boxes": [[round(x, 3) for x in b] for b in cfg["boxes"]]}
+                out, prm = region_blur(img, info, cfg, rng)
             elif job["blur"] == "focus":
                 out, prm = focus_blur(img, v["r"], cw, H, quad, info["card_size"], focus_config(rng, info["card_size"]))
                 prm.pop("focus_line_px", None)
