@@ -40,8 +40,20 @@ input:
   antialias: true
 
 augment:                       # applied to the card (uint8) before the resize, train only
-  jitter: 0.1                  # ColorJitter brightness/contrast/saturation strength (0 = off)
+  # 2026-12-02: jitter off. Brightness / contrast +-10% moves the edge cues the model reads ~1.6x more than half the
+  # L1 max -> L2 min step, so an OK card can look like NOK. Only label-safe augments below: on 41 real OK cards x 12
+  # random draws, cast +-0.05 with gamma 0.9-1.12 never moved the cues past that half step (max 0.97, median 0.21);
+  # +-0.10 / 0.8-1.25 did in 12% of draws, +-0.08 / 0.85-1.2 in 5%.
+  jitter: 0.0                  # ColorJitter brightness/contrast/saturation strength (0 = off)
   hflip: false                 # mirrored text: off
+  color_cast:                  # per-channel gain: R, B in 1 +- max, G in 1 +- max/2
+    p: 0.4
+    max: 0.05
+  gamma:                       # gamma log-uniform in range (< 1 brighter, > 1 darker)
+    p: 0.5
+    range: [0.9, 1.12]
+  # Not online on purpose: washout / haze (even a = 0.10 moves the cues 1.6x the safe limit, and real NOK cards are
+  # washed out more often than OK ones), noise, JPEG, contrast. Washout lives in the synthetic NOK build instead.
 
 train:
   epochs: 30

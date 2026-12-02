@@ -6,7 +6,7 @@ Data: cards from cut_card.py, split offline by split.py (identity-grouped, strat
     <data.root>/train/<class>/**.png
     <data.root>/val/<class>/**.png
 
-Input pipeline = production: card BGR -> RGB -> [train: colour jitter on uint8] -> ScriptTransform
+Input pipeline = production: card BGR -> RGB -> [train: colour cast / gamma / jitter on uint8] -> ScriptTransform
 (Resize((H, W), bilinear, antialias) on the uint8 tensor, then /255). The ImageNet normalisation is part of
 the model (common.Normalized), so the exported engine takes exactly what the production pre-transform outputs.
 
@@ -74,6 +74,29 @@ class CardDataset(Dataset):
         # sharp cards lose >40% of their Laplacian energy, as much as a light blur)
         self.jitter = T.ColorJitter(brightness=j, contrast=j, saturation=j) if j > 0 else None
         self.hflip = train and bool(aug_cfg.get("hflip", False))
+        # Photometric augments that keep the blur label (measured 2026-12-02 on sharp and L1-max cards: they move
+        # the Laplacian energy / edge slope by < half the L1 max -> L2 min step). Linear brightness, contrast and
+        # washout are left out: +-10% already moves those cues more than that.
+        cc, gm = aug_cfg.get("color_cast") or {}, aug_cfg.get("gamma") or {}
+        self.cast_p, self.cast_max = (float(cc.get("p", 0)), float(cc.get("max", 0))) if train else (0.0, 0.0)
+        self.gamma_p = float(gm.get("p", 0)) if train else 0.0
+        self.gamma_range = tuple(gm.get("range", (1.0, 1.0)))
+
+    def photometric(self, rgb):
+        """Colour cast (per-channel gain: R, B in 1 +- max, G in 1 +- max/2) and gamma (log-uniform in range),
+        applied together as one per-channel LUT on the uint8 RGB card."""
+        gains, g = np.ones(3), 1.0
+        if self.cast_p > 0 and random.random() < self.cast_p:
+            m = self.cast_max
+            gains = np.array([random.uniform(1 - m, 1 + m), random.uniform(1 - m / 2, 1 + m / 2), random.uniform(1 - m, 1 + m)])
+        if self.gamma_p > 0 and random.random() < self.gamma_p:
+            lo, hi = self.gamma_range
+            g = math.exp(random.uniform(math.log(lo), math.log(hi)))
+        if g == 1.0 and np.all(gains == 1):
+            return rgb
+        x = (np.arange(256) / 255.0) ** g * 255.0
+        lut = np.clip(np.stack([x * k for k in gains], 1), 0, 255).astype(np.uint8).reshape(256, 1, 3)
+        return cv2.LUT(rgb, lut)
 
     def __len__(self):
         return len(self.items)
@@ -83,7 +106,10 @@ class CardDataset(Dataset):
         bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
         if bgr is None:
             raise RuntimeError(f"cannot read {path}")
-        img = torch.from_numpy(card_to_rgb(bgr))            # HWC uint8 RGB, = blur-detection-pre output
+        rgb = card_to_rgb(bgr)                              # HWC uint8 RGB, = blur-detection-pre output
+        if self.cast_p > 0 or self.gamma_p > 0:
+            rgb = self.photometric(np.ascontiguousarray(rgb))
+        img = torch.from_numpy(rgb)
         if self.jitter is not None or self.hflip:
             chw = img.permute(2, 0, 1)
             if self.jitter is not None:
