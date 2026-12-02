@@ -12,7 +12,8 @@ TorchScript at 550x350).
 | `configs/blur_576x352.yaml` | all settings (data, input size, augment, train, export). `blur_550x350.yaml` = current prod size |
 | `download_weights.py` | (machine with internet) timm weights → `weights/<model>/{model.safetensors,config.json}` |
 | `cut_card.py` | raw photos + OCR json → warped cards (PNG, lossless), same code as `idcard-quality-cut-card` |
-| `split.py` | offline train/val split by identity, stratified (class, doc, resolution, blur type, level) |
+| `prepare_real.py` | real labelled photos (`labels.csv`) → production card cut, once → real train / val / test cards |
+| `split.py` | (old layout, optional) synthetic train/val split by identity, stratified |
 | `train.py` | fine-tunes; mean/std normalisation is inside the model (prod feeds `[0,1]`) |
 | `predict.py` | scores a folder of cards, or raw photos with `--ocr-root` (cut like prod first) |
 | `export_onnx.py` | checkpoint → ONNX (`x [3,H,W]` → `linear_1`) for TensorRT |
@@ -27,21 +28,34 @@ python download_weights.py --out-dir weights      # convnext_nano.in12k_ft_in1k 
 ```
 Default weights are Apache-2.0. ConvNeXt V2 (`convnextv2_*.fcmae_*`) is CC-BY-NC-4.0: experiments only.
 
-## 2-3 in one command: build_data.py (recommended)
-Sharp raw photos -> blurred OK / NOK set (`tools/blur/blur_build_dataset.py`) -> production card cut (parallel)
--> train / val split, with the manifest wired in automatically. Every run is a new version `<out-root>/v1`,
-`v2`, ... (`raw/`, `cards/`, `split/` = data.root, `run.json` = command + git commit):
+## Data plan
+- **Train** = synthetic cards (build_data.py, no split) + the real train set.
+- **Val** (picks `best.pt`) and **test** (scored once at the end) = the real labelled sets, never synthetic.
+
+Real set (`build_blur_dataset/real_dataset/labels.csv`, one row per photo: `file, set, ls_label, slug, doc, label,
+group, was_wrong`): `ro_net` + `mo_doc_ro` = OK, `mo_doc_kho` + `rat_mo` = NOK. Variants (config
+`data.real.*_variant`): `merge` = all 4, `easy` = ro_net + rat_mo, `hard` = mo_doc_ro + mo_doc_kho, `none`.
+
+## 2a. Synthetic train set: build_data.py
+Sharp raw photos -> blurred OK / NOK set (`tools/blur/blur_build_dataset.py`) -> production card cut (parallel).
+Every run is a new version `<out-root>/v1`, `v2`, ... (`raw/`, `cards/` = data.root, `run.json` = command + git commit):
 ```bash
 python build_data.py --in-dir data/sharp_all --ocr-root data/export_4788/ocr --out-root data/blur_data \
-    --config configs/blur_576x352.yaml                      # -> data/blur_data/v<next>
-# redo one stage of an existing version, e.g. the split of v2 with other settings:
-python build_data.py --out-root data/blur_data --version v2 --config configs/blur_576x352.yaml \
-    --stages split --overwrite --set split.val_ratio=0.2
-python train.py --config configs/blur_576x352.yaml --set data.root=data/blur_data/v2/split
+    --config configs/blur_576x352.yaml                      # -> data/blur_data/v<next>/cards
 ```
 Options: `--shares`, `--mix`, `--blur-config` (blur build), `--seed`, `--workers`, `--clean-raw` (delete the
-blurred raw photos after the cut, keep `manifest.csv`). Logs: `vN/raw/manifest.csv`,
-`vN/cards/cut_card_log.csv`, `vN/split/split_report.txt`. Steps 2 and 3 below are the same, by hand.
+blurred raw photos after the cut, keep `manifest.csv`). Logs: `vN/raw/manifest.csv`, `vN/cards/cut_card_log.csv`.
+`--stages build,cut,split` still makes the old synthetic train/val split (section 3).
+
+## 2b. Real val / test set: prepare_real.py (once)
+```bash
+python prepare_real.py --labels build_blur_dataset/real_dataset/labels.csv \
+    --ocr-root data/export_4788/ocr --out build_blur_dataset/real_cards
+```
+Cuts every photo like production into `real_cards/<same path>.png` and writes `real_cards/labels.csv` (same
+columns + `source`). Photos production would reject are in `real_cards/cut_log.csv` and left out. If the real
+images are already cards, skip this and point `data.real.labels` at the original `labels.csv` (train.py warns when
+the images do not have a card's ~1.58 aspect ratio).
 
 ## 2. Cut the cards
 Images: raw photos (not warped), names containing `pair_<id>_<side>` (a prefix such as `CCCD_FRONT_CHIP__` or a
@@ -54,7 +68,7 @@ python cut_card.py --src $B/synthetic_dataset/NOK --ocr-root $B/ocr_dataset --ou
 ```
 Check `cut_card_log.csv` in each output folder for skipped images (`no_ocr_json`, `card_too_small`, ...).
 
-## 3. Split train / val (offline)
+## 3. Split train / val (old layout, `data.real.labels: null`)
 ```bash
 python split.py --config configs/blur_576x352.yaml          # split.src -> data.root/{train,val} (real copies; split.link=move to save disk)
 ```
@@ -67,13 +81,20 @@ Read `split_report.txt` (flags strata missing from val or far off target); `spli
 
 ## 4. Train
 ```bash
-python train.py --config configs/blur_576x352.yaml
-python train.py --config configs/blur_576x352.yaml --set input.width=550 input.height=350 train.epochs=5
+python train.py --config configs/blur_576x352.yaml --set data.root=data/blur_data/v3/cards \
+    data.real.labels=build_blur_dataset/real_cards/labels.csv
+# only the hard real images in train, 3x weight; or no synthetic at all:
+python train.py --config configs/blur_576x352.yaml --set data.real.train_variant=hard data.real.train_repeat=3
+python train.py --config configs/blur_576x352.yaml --set data.real.synthetic=false
 ```
-- Needs `<data.root>/train/<class>/` and `<data.root>/val/<class>/` from split.py.
+- `data.root` = synthetic cards `<root>/<class>/<DOC>/*.png` (a split.py folder also works: its `train/` only).
+- `data.real`: `labels`, `synthetic` (use the synthetic cards), `train_variant` / `train_repeat` (real images in
+  train), `val_variant` (model selection), `test_variant`, `test`. `labels: null` = old layout `<root>/{train,val}`.
 - `data.classes: [sharp, blur]`: blur must stay at index 1 (production reads `softmax[1]`).
 - The log must show `[weights] ...: N/N backbone tensors loaded`.
-- Outputs in `train.out`: `best.pt` (best val macro-F1), `last.pt`, `history.csv`, `val_pred_best.csv`, `config.yaml`.
+- Outputs in `train.out`: `best.pt` (best real-val macro-F1), `last.pt`, `history.csv`, `val_pred_best.csv`,
+  `val_report_best.txt`, `test_pred.csv`, `test_report.txt` (confusion, FAR = NOK→OK, FRR = OK→NOK, accuracy per
+  slug / doc / group / was_wrong), `config.yaml`.
 
 ## 5. Predict
 ```bash

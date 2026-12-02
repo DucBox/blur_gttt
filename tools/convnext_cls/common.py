@@ -38,6 +38,8 @@ def find_ocr_json(img_path, ocr_root):
             if exact.exists():
                 return exact
         cands = sorted(pdir.glob(f"{m[2]}_*.json"))
+        if not cands:
+            return None
         if rest and len(cands) > 1:
             pref = [c for c in cands if rest.startswith(c.name[len(m[2]) + 1:].split(".")[0])]
             if len(pref) == 1:

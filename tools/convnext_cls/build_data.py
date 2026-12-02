@@ -1,29 +1,30 @@
 #!/usr/bin/env python3
-"""End to end: folder of sharp raw photos -> blurred OK / NOK set -> production card cut -> train / val split.
+"""End to end: folder of sharp raw photos -> blurred OK / NOK set -> production card cut (= synthetic TRAIN set).
+
+Validation and test are the real labelled set (prepare_real.py -> data.real.labels), so by default nothing is
+split: train.py reads <out-root>/vN/cards directly. The split stage stays available (--stages build,cut,split)
+for the old synthetic-val layout.
 
 Every run writes a new version folder <out-root>/v1, v2, ... (never overwrites an older one):
     <out-root>/vN/raw/      blurred raw photos {OK,NOK}/<DOC>/<stem>.jpg + manifest.csv + config.json (blur config)
-    <out-root>/vN/cards/    cut cards <class>/<DOC>/<stem>.png + cut_card_log.csv
-    <out-root>/vN/split/    train/, val/, split.csv, split_report.txt   (= data.root for train.py)
+    <out-root>/vN/cards/    cut cards <class>/<DOC>/<stem>.png + cut_card_log.csv   (= data.root for train.py)
+    <out-root>/vN/split/    only with the split stage: train/, val/, split.csv, split_report.txt
     <out-root>/vN/run.json  command, arguments, git commit, time of every run in that version
 
-Stages (all by default, or a subset with --stages on an existing --version, e.g. to redo only the split):
+Stages (build,cut by default, or a subset with --stages on an existing --version):
     build   tools/blur/blur_build_dataset.py   raw photos -> <work>/raw/{OK,NOK}/<DOC>/<stem>.jpg + manifest.csv
             (every photo used once: orig / L1 -> OK, L2 / L3 -> NOK; shares, blur mix and bands from blur_augment.py,
             or --blur-config / --shares / --mix)
     cut     same code as production (prod.cut_card: warp to card_size + rotate), in parallel
             -> <work>/cards/<class>/<DOC>/<stem>.png (lossless), OK -> data.classes[0], NOK -> data.classes[1].
             The OCR json is the one of the SOURCE photo (blurring does not move the card).
-    split   split.py with split.src = <work>/cards and split.meta = <work>/raw/manifest.csv
+    split   (optional) split.py with split.src = <work>/cards and split.meta = <work>/raw/manifest.csv
             -> <work>/split/{train,val}/<class>/<DOC>/..., split.csv, split_report.txt
 
 Usage:
     python build_data.py --in-dir data/sharp_all --ocr-root data/export_4788/ocr --out-root data/blur_data \\
-        --config configs/blur_576x352.yaml                                   # -> data/blur_data/v<next>
-    # redo only the split of v2 (other val_ratio, exclude...) on its existing cards:
-    python build_data.py --out-root data/blur_data --version v2 --config configs/blur_576x352.yaml \\
-        --stages split --overwrite --set split.val_ratio=0.2
-Then:  python train.py --config configs/blur_576x352.yaml --set data.root=data/blur_data/v2/split
+        --config configs/blur_576x352.yaml                                   # -> data/blur_data/v<next>/cards
+Then:  python train.py --config configs/blur_576x352.yaml --set data.root=data/blur_data/v3/cards
 """
 
 import argparse
@@ -46,6 +47,7 @@ from prod import cut_card
 HERE = Path(__file__).resolve().parent
 BUILD = HERE.parent / "blur" / "blur_build_dataset.py"
 STAGES = ("build", "cut", "split")
+DEFAULT_STAGES = ("build", "cut")              # val / test = real set, no synthetic split
 
 try:
     from tqdm import tqdm
@@ -131,7 +133,8 @@ def main():
     ap.add_argument("--out-root", type=Path, required=True, help="versions folder: <out-root>/v1, v2, ...")
     ap.add_argument("--version", help="existing version to (re)run stages on, e.g. v2 (default: a new v<next> "
                                       "when build runs, else the latest)")
-    ap.add_argument("--stages", default=",".join(STAGES), help="comma list of build, cut, split (default all)")
+    ap.add_argument("--stages", default=",".join(DEFAULT_STAGES),
+                    help="comma list of build, cut, split (default build,cut: no split, val/test = real set)")
     ap.add_argument("--blur-config", type=Path, help="JSON overriding blur shares / mix / levels (blur_build_dataset)")
     ap.add_argument("--shares", help="e.g. orig=0.15,L1=0.30,L2=0.40,L3=0.15 (blur_build_dataset)")
     ap.add_argument("--mix", help="e.g. defocus=0.2,region=0.35,... (blur_build_dataset)")
@@ -209,7 +212,7 @@ def main():
             cmd.append("--overwrite")
         run(cmd)
 
-    root = load_config(a.config, sets)["data"]["root"]
+    root = load_config(a.config, sets)["data"]["root"] if "split" in stages else cards
     print(f"\n[build_data] {version}: {', '.join(stages)} done in {(time.time() - t0) / 60:.1f} min\n"
           f"  train:  python train.py --config {a.config} --set data.root={root}")
 

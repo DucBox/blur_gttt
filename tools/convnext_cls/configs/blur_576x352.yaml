@@ -7,7 +7,17 @@ model:
   drop_path: 0.1
 
 data:
-  root: data/blur_cls          # <root>/train/<class>/..., <root>/val/<class>/...  (written by split.py)
+  # synthetic train cards: build_data.py <out-root>/vN/cards (<root>/<class>/<DOC>/*.png, no split).
+  # A split.py folder also works (only its train/ is used). With real.labels null: old layout <root>/{train,val}.
+  root: data/blur_data/v3/cards
+  real:                        # real labelled cards (prepare_real.py output): val = model selection, test = final score
+    labels: build_blur_dataset/real_cards/labels.csv
+    synthetic: true            # false = train on the real train set only
+    train_variant: merge       # real train images added to training: merge | easy | hard | none
+    train_repeat: 1            # each real train image is seen this many times per epoch (synthetic once)
+    val_variant: merge         # best.pt = best macro-F1 on this real val set
+    test_variant: merge
+    test: true                 # score best.pt on the real test set at the end (test_report.txt)
   # index order of the classes. Production post-processing reads softmax[1] as the blur score,
   # so blur MUST stay at index 1.
   classes: [sharp, blur]
