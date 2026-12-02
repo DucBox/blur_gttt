@@ -31,7 +31,8 @@ Mỗi loại ứng với một nguyên nhân khi chụp thẻ bằng điện tho
 | `shake` | Rung tay | Kernel theo quỹ đạo ngẫu nhiên |
 | `zoom` | Đưa máy lại gần / ra xa khi chụp | `A.ZoomBlur` |
 | `lowres` | Thẻ nhỏ trong khung, zoom số, nén khi gửi | `A.Downscale` + `A.ImageCompression` |
-| `lowlight` | Thiếu sáng: phơi sáng lâu và nhiễu | Motion nhẹ + `A.GaussNoise` |
+| `smear` | Điện thoại khử nhiễu mạnh: cạnh đậm (MRZ, vân tay, chữ ký) vẫn nét, chữ nhỏ nhạt và hoa văn nền bị nhòe như màu nước; hay kèm bạc màu | Bạc màu (40% ảnh) → defocus nhẹ → nhiễu → lọc giữ cạnh (bilateral) |
+| `lowlight` (v2) | Thiếu sáng: nhiễu + khử nhiễu mạnh + ám màu; 50% ảnh điện thoại tự kéo sáng lại | Giảm phơi sáng → nhiễu → (50%: tăng gain về độ sáng thường) → lọc giữ cạnh → ám màu (độ ám không theo mức) |
 
 Kích thước mờ tính theo **% bề rộng thẻ trong ảnh**, nên cùng một mức trông giống nhau trên thẻ 400 px và thẻ 1500 px. Riêng `lowres` tính theo bề rộng thẻ (px) sau khi thu nhỏ.
 
@@ -49,7 +50,8 @@ Mỗi mức là một **dải** giá trị; khi sinh dữ liệu, giá trị đ�
 | gaussian (sigma) | L1: 0,135–0,22% | L2: 0,25–0,33% · L3: 0,35–0,44% |
 | zoom (hệ số) | L1: 1,011–1,017 | L2: 1,032–1,038 · L3: 1,046–1,054 |
 | lowres (bề rộng thẻ, JPEG) | L1: 340→300 px, q 87→83 | L2: 260→215 px, q 72→63 · L3: 190→170 px, q 58→52 |
-| lowlight (độ dài, nhiễu) | L1: 0,36–0,44%, σ 4,5–5,5 | L2: 0,99–1,10%, σ 10–11 · L3: 1,10–1,21%, σ 11–12 |
+| smear (defocus nhẹ, sigma màu bộ lọc) | L1: 0,08–0,13%, 14–22 | L2: 0,18–0,22%, 32–45 · L3: 0,24–0,30%, 45–60 |
+| lowlight (phơi sáng, defocus nhẹ, sigma màu bộ lọc) | L1: ×0,82–0,70, 0,08–0,14%, 14–24 | L2: ×0,66–0,58, 0,20–0,26%, 32–42 · L3: ×0,56–0,46, 0,28–0,36%, 44–58 |
 | Blur vùng (bán kính tối đa) | L1-: 0,36–0,44% · L1: 0,54–0,59% | L2: 0,90–1,10% · L3: 1,35–1,65% |
 
 Sửa ở `CARD_LEVELS` và `FOCUS_LEVELS` trong `blur_augment.py`. Nhãn OK / NOK theo tên mức: `L1-`, `L1` là OK, còn lại là NOK (`level_label`).
@@ -105,33 +107,57 @@ python tools/blur/blur_build_dataset.py --in-dir <thư mục ảnh nét> --ocr-r
 
 | Nhóm | Tỷ lệ mặc định | 10k ảnh | Nhãn |
 |---|---|---|---|
-| `orig`: giữ nguyên | 25% | 2.500 | OK |
-| `L1`: augment 1 lần trong dải OK (L1-, L1) | 25% | 2.500 | OK |
-| `L2`: augment 1 lần trong dải L2 | 30% | 3.000 | NOK |
-| `L3`: augment 1 lần trong dải L3 | 20% | 2.000 | NOK |
+| `orig`: giữ nguyên | 15% | 1.500 | OK |
+| `L1`: augment 1 lần trong dải OK (L1-, L1) | 30% | 3.000 | OK |
+| `L2`: augment 1 lần trong dải L2 | 40% | 4.000 | NOK |
+| `L3`: augment 1 lần trong dải L3 | 15% | 1.500 | NOK |
 
 L3 để ít hơn L2 vì ảnh rất mờ, model dễ nhận ra; phần lớn NOK là L2, sát ranh giới OK/NOK. Việc chia làm riêng và đúng số lượng cho từng loại thẻ. Ảnh gốc cũng được lưu lại qua cùng bộ nén JPEG như ảnh augment, để model không dựa vào việc ảnh có bị nén lại hay không mà đoán nhãn.
 
 **Tỷ lệ nguyên nhân** (`BUILD_MIX`), áp dụng riêng cho phần L1 và cho phần L2 + L3, nên loại mờ không gợi ý nhãn:
 
-| defocus | Blur vùng | gaussian | motion | shake | lowlight | lowres | zoom |
-|---|---|---|---|---|---|---|---|
-| 35% | 15,7% | 10,7% | 8,7% | 8,7% | 8,7% | 6,7% | 5,7% |
+| smear | Blur vùng (`region`) | defocus | lowlight | motion | shake | gaussian | lowres | zoom |
+|---|---|---|---|---|---|---|---|---|
+| 20% | 24% | 18% | 10% | 7% | 7% | 6% | 4% | 4% |
 
-Tỷ lệ này dựa trên 65 ảnh mờ thật trong `tap_anh_do_net` (53 hơi mờ, 12 rất mờ), phân loại bằng mắt: khoảng 60% mờ đều do lấy nét, 10% lấy nét sai vùng, 10% chuyển động, 12% thiếu sáng, 5% độ phân giải thấp. Defocus được hạ xuống 35% và phần 5% dư chia đều cho 7 loại còn lại, để model gặp đủ loại.
+Ngoài ra còn **`benign`** (trọng số 12, **chỉ vào nhóm OK**, khoảng 11% của L1, khoảng 3% toàn tập). Đây là các ảnh production bị báo nhầm NOK: có **một vùng mờ liền**, lõi rất mờ, gradient dài, mép lượn sóng. Vùng này dịch ±4% và co giãn ×0,7–1,3 ở mỗi ảnh, còn chữ thông tin vẫn đọc được:
 
-Ví dụ phân bố 10k ảnh với cấu hình mặc định (`--dry-run` in đúng bảng này):
+| Kịch bản (`local_blur.BENIGN`) | Vùng mờ chính |
+|---|---|
+| CCCD mặt sau `giua_the` | con dấu + chữ ký + tên người ký + ngón trỏ trái, lan nhẹ xuống MRZ |
+| CCCD mặt sau `van_tay` | hai vân tay, lan nhẹ sang cuối dòng Cục cảnh sát / trật tự xã hội và ngày tháng |
+| CCCD mặt trước `tieu_de` | quốc hiệu + CĂN CƯỚC CÔNG DÂN (+ quốc huy); 50% lan nhẹ sang QR, 50% không chạm QR |
+| CC mặt trước `tieu_de` | quốc hiệu + CĂN CƯỚC (+ quốc huy) |
 
-| Loại mờ | L1 | L2 | L3 |
-|---|---|---|---|
-| defocus | 876 | 1.058 | 694 |
-| Blur vùng | 392 | 481 | 303 |
-| gaussian | 268 | 317 | 219 |
-| motion | 220 | 272 | 164 |
-| shake | 216 | 259 | 177 |
-| lowlight | 216 | 248 | 188 |
-| lowres | 168 | 199 | 137 |
-| zoom | 144 | 166 | 118 |
+Phần gradient chạm tới vùng quan trọng thì bị giới hạn (trần bốc ngẫu nhiên mỗi ảnh):
+
+| Vùng | Trần bán kính | So với mức |
+|---|---|---|
+| Chữ nhỏ (đặc điểm, ngày, Cục trưởng; số, họ tên, ngày sinh, quê quán…) | 0,0010–0,0022 | quanh L1 min |
+| MRZ (chữ to, nét dày, vẫn đọc được) | 0,0020–0,0036 | tối đa khoảng 1,2 × L1 max, dưới mức L2 của MRZ |
+| QR (khi được lan tới) | 0,0012–0,0035 | |
+
+Lõi vùng mờ có bán kính 0,0030–0,0090. 30% ảnh có thêm rung nhẹ toàn thẻ ở mức L1. CC mặt sau chưa có kịch bản.
+
+Tỷ lệ này (2026-12-02) dựa trên 333 ảnh production: 160 ảnh "mờ và đọc khó" bị lọt, 100 ảnh "rất mờ" bị lọt, 43 ảnh "rất mờ" bắt được. Ảnh bắt được là loại mờ đều synthetic đã có. 76% ảnh "rất mờ" bị lọt giữ cạnh đậm nét và chỉ mất chi tiết nhạt, nên có `smear`. Zoom và lowres chưa thấy trên ảnh thật nên được giảm.
+
+**Tổ hợp** (`GLOBAL_COMBO`): 45–60% ảnh "rất mờ" thật có thêm vệt theo một hướng, nên một ảnh mờ toàn thẻ có thể có thêm nguyên nhân phụ nhẹ hơn:
+
+| Nguyên nhân chính | Xác suất có nguyên nhân phụ | Nguyên nhân phụ |
+|---|---|---|
+| defocus, gaussian | 45% | rung 60% / chuyển động 40% |
+| motion, shake | 50% | defocus |
+| smear | 20% | rung / chuyển động nhẹ |
+| lowlight | 40% | rung |
+
+Mờ tuyến tính chia độ nặng theo bình phương: chính × cos a, phụ × sin a, với a từ 20° đến 55°, cùng mức và vị trí trong dải, nên mức tổng vẫn đúng L1 / L2 / L3. Smear và lowlight giữ nguyên độ mạnh; nguyên nhân phụ là mờ quang học nhẹ đặt trước bước khử nhiễu. Blur vùng có tổ hợp riêng (`local_blur.COMBO_PROB`). Tính cả hai, khoảng 37% ảnh augment có 2 nguyên nhân. Dùng `--dry-run` để in phân bố và tổ hợp theo đúng dữ liệu của bạn.
+
+Trang xem mẫu tất cả kiểu mờ toàn thẻ, riêng lẻ và tổ hợp, từ L1 min đến L3 max (có thể kèm ảnh thật để so; ảnh là thẻ thật nên chỉ giữ trong máy):
+
+```
+python tools/blur/blur_card_samples.py --src-dir data/sharp_src --ocr-root data/export_4788/ocr --out-dir /tmp/card_samples \
+    [--kinds smear,lowlight] [--real-dir <thư mục thẻ thật đã cắt, tên bắt đầu bằng loại thẻ>]
+```
 
 ### Cấu hình
 
@@ -139,9 +165,9 @@ Giá trị mặc định nằm ở đầu `blur_augment.py`. Không cần sửa 
 
 | Tham số | Ý nghĩa |
 |---|---|
-| `--shares orig=0.25,L1=0.25,L2=0.30,L3=0.20` | Tỷ lệ 4 nhóm (tự chuẩn hoá về tổng 1) |
+| `--shares orig=0.15,L1=0.30,L2=0.40,L3=0.15` | Tỷ lệ 4 nhóm (tự chuẩn hoá về tổng 1) |
 | `--mix defocus=0.4,focus=0.15,...` | Tỷ lệ nguyên nhân; loại nào không ghi hoặc bằng 0 thì bỏ |
-| `--config my.json` | File JSON ghi đè bất kỳ phần nào: `shares`, `mix`, `card_levels`, `focus_levels`, `focus` |
+| `--config my.json` | File JSON ghi đè bất kỳ phần nào: `shares`, `mix`, `card_levels`, `card` (tổ hợp, bạc màu, ám màu), `region_levels`, `region`, `focus_levels`, `focus` |
 | `--print-config` | In cấu hình đang dùng ra dạng JSON (dùng làm mẫu) |
 
 `--shares` và `--mix` được áp dụng sau `--config`. Cấu hình thực tế của mỗi lần chạy được lưu ở `<out-dir>/config.json`.

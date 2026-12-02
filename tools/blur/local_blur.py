@@ -159,6 +159,85 @@ REGION_HALF_SHARE = 0.2          # training: share of the 4 halves (nua_*) among
                                  # text clusters (where the production false accepts are)
 
 
+# ---------------------------------------------------------------- benign mode (2026-12-02)
+# Regional blur that leaves the card readable -> label OK (production false rejects). ONE soft area, like a real
+# out-of-focus patch: heavy in its core, a long wobbly gradient around it, the rest of the card sharp. The personal
+# text only gets the tail of the gradient, capped: small text (dates, features, Cuc truong, front fields) at most
+# ~L1, the MRZ (big, thick print, still readable) a bit more, never L2. Scenarios agreed with the labelling team:
+#   CCCD back  'giua_the'   stamp + signature + signer name + left fingerprint, fading down into the MRZ (MRZ mild)
+#   CCCD back  'van_tay'    both fingerprints, fading onto the end of the Cuc truong lines and the date (readable)
+#   CCCD front 'tieu_de'    national header + CAN CUOC CONG DAN (+ emblem); half of them fade lightly onto the QR,
+#                           half never touch it
+#   CC front   'tieu_de'    national header + CAN CUOC (+ emblem)
+# Boxes are jittered / resized per image (BENIGN_JITTER, BENIGN_AREA) so the area is never the same twice.
+BENIGN = {
+    "CCCD_BACK_CHIP": {
+        "giua_the": ("Con dấu + chữ ký + tên người ký + ngón trỏ trái, lan nhẹ xuống MRZ",
+                     [(0.22, 0.28, 0.53, 0.64), (0.53, 0.04, 0.77, 0.58)]),
+        "van_tay": ("Hai vân tay, lan nhẹ sang cuối dòng Cục cảnh sát / trật tự xã hội và ngày tháng",
+                    [(0.54, 0.00, 1.00, 0.56)])},
+    "CCCD_FRONT_CHIP": {
+        "tieu_de": ("Quốc hiệu + CĂN CƯỚC CÔNG DÂN (+ quốc huy)", [(0.10, 0.00, 0.78, 0.31)])},
+    "CC_FRONT_CHIP": {
+        "tieu_de": ("Quốc hiệu + CĂN CƯỚC (+ quốc huy)", [(0.10, 0.00, 0.78, 0.38)])},
+}
+# Caps on the personal text (ZONES names) and on the MRZ / QR: radius there = min(radius, cap), drawn per image.
+BENIGN_SMALL = {"CCCD_BACK_CHIP": ["feature", "issue_date", "cuc_truong"],
+                "CCCD_FRONT_CHIP": ["labels", "origin_address", "expiry", "id", "name"],
+                "CC_FRONT_CHIP": ["id_label", "name_label", "fields", "id", "name"]}
+BENIGN_MRZ = {"CCCD_BACK_CHIP": (0.00, 0.64, 1.00, 1.00)}
+BENIGN_QR = {"CCCD_FRONT_CHIP": (0.79, 0.00, 1.00, 0.31)}
+SMALL_CAP = (0.0015, 0.0028)     # small text: light spill only, readable (inside L1: 0.0018-0.0030)
+MRZ_CAP = (0.0020, 0.0036)       # MRZ: up to ~1.2 x L1 max (HEAVY_FACTOR logic: big print reads longer), never L2
+QR_CAP = (0.0012, 0.0035)        # QR when the spill reaches it
+QR_TOUCH = 0.5                   # share of front images whose blur spills onto the QR (else the QR stays sharp)
+PROTECT_FADE = 0.06              # width of the cap transition (card widths): wide, no hard sharp / blurry seam
+MRZ_SOFT_PROB = 0.7              # CCCD back: share where the MRZ is also mildly soft (radius drawn in MRZ_CAP)
+BENIGN_R = (0.0030, 0.0090)      # core radius of the area (card widths): soft to far past L3
+BENIGN_REST = (0.0006, 0.0015)   # radius far from the area (card widths): a real card is never razor sharp next to
+                                 # a heavy blur; stays below L1 min (0.0018)
+BENIGN_SPREAD = (0.15, 0.35)     # gradient width around the core (card widths), wobbly edge (REGION_WOBBLE)
+BENIGN_JITTER = 0.04             # area shifted by up to this (card size share)
+BENIGN_AREA = (0.45, 0.90)       # core size x this: the core is smaller than the area, the gradient fills the rest
+BENIGN_SHAKE_PROB = 0.3          # + light whole-card shake / motion ('hoi nhoe, rung nhe')
+BENIGN_SHAKE_FRAC = (0.3, 0.8)   # its length = this x a draw in the L1 band of shake / motion
+
+
+def pick_benign(rng, doc):
+    names = list(BENIGN[doc])
+    return names[int(rng.integers(len(names)))]
+
+
+def benign_config(rng, doc, region, t=None, rest=None, spread=None, seed=None, qr=None):
+    """region_radius-compatible config: one soft area at BENIGN_R(t) with a long gradient, caps on the personal text,
+    MRZ and (unless qr) QR. qr: None = random (QR_TOUCH), True = the blur may spill onto the QR, False = QR sharp."""
+    title, boxes = BENIGN[doc][region]
+    t = float(rng.uniform()) if t is None else t
+    target = BENIGN_R[0] + t * (BENIGN_R[1] - BENIGN_R[0])
+    rest = float(rng.uniform(*BENIGN_REST)) if rest is None else rest
+    spread = float(rng.uniform(*BENIGN_SPREAD)) if spread is None else spread
+    area = float(rng.uniform(*BENIGN_AREA))
+    du, dv = rng.uniform(-BENIGN_JITTER, BENIGN_JITTER, size=2)
+    boxes = [scale_box((u0 + du, v0 + dv, u1 + du, v1 + dv), area) for u0, v0, u1, v1 in boxes]
+    zones = {**ZONES[doc]["fine"], **ZONES[doc]["big"]}
+    small = float(rng.uniform(*SMALL_CAP))
+    caps = [(zones[z], small) for z in BENIGN_SMALL.get(doc, [])]
+    floors = []
+    if doc in BENIGN_MRZ:
+        mrz = float(rng.uniform(*MRZ_CAP))
+        caps.append((BENIGN_MRZ[doc], mrz))
+        if rng.uniform() < MRZ_SOFT_PROB:          # mildly soft MRZ, whatever the scenario
+            floors.append((BENIGN_MRZ[doc], float(rng.uniform(MRZ_CAP[0], mrz))))
+    if doc in BENIGN_QR:
+        qr = (rng.uniform() < QR_TOUCH) if qr is None else qr
+        caps.append((BENIGN_QR[doc], float(rng.uniform(*QR_CAP)) if qr else rest))
+    return {"mode": "region", "doc": doc, "region": region, "title": title, "boxes": boxes, "heavy": False,
+            "caps": caps, "floors": floors, "qr_touch": bool(qr) if doc in BENIGN_QR else None,
+            "level": "L1", "t": t, "target": target, "r0": rest, "base": rest / target, "style": "benign",
+            "spread": spread, "area": area, "tilt": 0.0, "tilt_dir": 0.0, "combo": None,
+            "seed": int(rng.integers(1 << 30)) if seed is None else seed}
+
+
 def pick_region(rng, doc):
     """Random region of a document type: halves share REGION_HALF_SHARE, clusters the rest (evenly inside each)."""
     names = list(REGIONS[doc])
@@ -242,7 +321,20 @@ def region_radius(cfg, u, v, aspect):
         ramp = (u - 0.5) * np.cos(th) + (v - 0.5) / aspect * np.sin(th)
         base = np.minimum(base + cfg["tilt"] * cfg["target"] * ramp, cfg["target"])
     r = base + (core - base) * fall
-    return np.clip(r, 0.1 * cfg["target"], REGION_MAX * cfg["target"])
+    r = np.clip(r, 0.1 * cfg["target"], REGION_MAX * cfg["target"])
+    for box, fl in cfg.get("floors") or ():  # benign mode: mildly soft MRZ, smooth transition
+        u0, v0, u1, v1 = box
+        dx = np.maximum(np.maximum(u0 - u, u - u1), 0)
+        dy = np.maximum(np.maximum(v0 - v, v - v1), 0) / aspect
+        w = 0.5 * (1 + np.cos(np.pi * np.clip(np.hypot(dx, dy) / PROTECT_FADE, 0, 1)))
+        r = np.maximum(r, fl * w)
+    for box, cap in cfg.get("caps") or ():   # benign mode: personal text / MRZ / QR capped, smooth transition
+        u0, v0, u1, v1 = box
+        dx = np.maximum(np.maximum(u0 - u, u - u1), 0)
+        dy = np.maximum(np.maximum(v0 - v, v - v1), 0) / aspect
+        w = 0.5 * (1 + np.cos(np.pi * np.clip(np.hypot(dx, dy) / PROTECT_FADE, 0, 1)))   # smooth 1 -> 0
+        r = r * (1 - w) + np.minimum(r, cap) * w
+    return r
 
 
 def growth(cfg, u, v, aspect):

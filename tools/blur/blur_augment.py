@@ -8,7 +8,18 @@ Blur types (each tied to how a phone capture actually goes blurry):
     gaussian    soft / smudged lens, generic optical low-pass                       (albumentations GaussianBlur)
     zoom        phone moved toward / away from the card during exposure          (albumentations ZoomBlur)
     lowres      card too small in frame, digital zoom, transmission: downscale + JPEG (Downscale + ImageCompression)
-    lowlight    long exposure in dim light: small motion + sensor noise          (custom kernel + GaussNoise)
+    smear       phone noise reduction erasing faint detail (2026-12-02, from the production misses): strong edges
+                (MRZ, fingerprints, signature, stamp) stay crisp, thin low-contrast text and background print are
+                smeared like watercolour; light defocus + noise + edge-preserving smoothing, often washed out
+    lowlight    dim light (v2, 2026-12-02): under-exposure + sensor noise + strong noise reduction (smear) + a
+                colour cast; half of them brightened back by the phone (gain before the noise reduction: normal
+                brightness, amplified noise smeared away); the old version (motion + raw noise ~10x real) is gone,
+                motion now comes as a combo
+
+Combos (2026-12-02): real blurry cards mostly mix causes (defocus with a directional smear in 45-60% of the very
+blurry ones), so a card-mode blur can carry a second, lighter cause (GLOBAL_COMBO): severity is split in quadrature
+(main x cos a, second x sin a, same level and band position) for the linear blurs; smear / lowlight keep their full
+strength and get a light optical blur before the noise reduction (optics come before the phone processing).
 
 Two modes:
     card    the whole image is blurred with one of the types above
@@ -70,10 +81,41 @@ CARD_LEVELS = {
              ("L3", {"factor": (1.046, 1.054)})],
     "lowres": [("L1", {"width": (340, 310), "jpeg_q": (87, 84)}), ("L2", {"width": (270, 215), "jpeg_q": (74, 63)}),
                ("L3", {"width": (190, 170), "jpeg_q": (58, 52)})],
-    "lowlight": [("L1", {"len": (0.0036, 0.0040), "noise": (4.5, 5.0)}),
-                 ("L2", {"len": (0.0091, 0.0110), "noise": (9.5, 11.0)}),      # the old L3 band cut in two
-                 ("L3", {"len": (0.0110, 0.0121), "noise": (11.0, 12.0)})],
+    # pre = light defocus radius, noise = sensor noise sigma before the noise reduction, sc = colour sigma of the
+    # edge-preserving filter (edges with more contrast than ~2 sc survive), ss = its spatial sigma (fraction of the
+    # card width), it = passes, wash = washout strength when drawn (WASH_PROB). Calibrated 2026-12-02 on the production
+    # misses, by eye on the small text (the detail index under-reads the flat, edge-kept smear): L2 on CCCD back keeps
+    # strong-edge detail 0.90x of sharp (real 'rat mo' misses 0.91) while the small text is as smeared as theirs.
+    "smear": [("L1", {"pre": (0.0008, 0.0013), "noise": (2.0, 3.0), "sc": (14.0, 22.0), "ss": (0.0020, 0.0028),
+                      "it": (2.0, 2.0), "wash": (0.05, 0.12)}),
+              ("L2", {"pre": (0.0018, 0.0022), "noise": (3.0, 5.0), "sc": (32.0, 45.0), "ss": (0.0033, 0.0040),
+                      "it": (2.0, 2.0), "wash": (0.12, 0.25)}),
+              ("L3", {"pre": (0.0024, 0.0030), "noise": (5.0, 7.0), "sc": (45.0, 60.0), "ss": (0.0040, 0.0050),
+                      "it": (3.0, 3.0), "wash": (0.20, 0.35)})],
+    # exp = exposure gain (dimmer), pre / noise / sc / ss / it as smear (2026-12-02: pre added, the edge-preserving
+    # filter alone left L2 min looking sharp). The colour cast is drawn apart (LOWLIGHT_CAST),
+    # the same at every level, so the cast never tells the label.
+    "lowlight": [("L1", {"exp": (0.82, 0.70), "pre": (0.0008, 0.0014), "noise": (3.0, 5.0), "sc": (14.0, 24.0),
+                         "ss": (0.0022, 0.0030), "it": (2.0, 2.0)}),
+                 ("L2", {"exp": (0.66, 0.58), "pre": (0.0020, 0.0026), "noise": (6.0, 8.0), "sc": (32.0, 42.0),
+                         "ss": (0.0034, 0.0042), "it": (2.0, 2.0)}),
+                 ("L3", {"exp": (0.56, 0.46), "pre": (0.0028, 0.0036), "noise": (8.0, 10.0), "sc": (44.0, 58.0),
+                         "ss": (0.0042, 0.0052), "it": (3.0, 3.0)})],
 }
+WASH_PROB = 0.4                 # smear: share of images also washed out (veiling glare / over-exposure)
+LOWLIGHT_CAST = (0.03, 0.12)    # lowlight: per-channel gain deviation of the colour cast (any level)
+LOWLIGHT_AUTO = 0.5             # lowlight: share where the phone brightens the dim shot back (gain before the noise
+LOWLIGHT_AUTO_GAIN = (0.75, 1.0)  # reduction, so the noise is amplified then smeared): x 1/exp x this
+# Second cause per card-mode blur: {main: (probability, {second: weight})}; COMBO_ANGLE_G = quadrature split (deg).
+GLOBAL_COMBO = {"defocus": (0.45, {"shake": 0.6, "motion": 0.4}),
+                "gaussian": (0.45, {"shake": 0.6, "motion": 0.4}),
+                "motion": (0.50, {"defocus": 1.0}),
+                "shake": (0.50, {"defocus": 1.0}),
+                "smear": (0.20, {"shake": 0.6, "motion": 0.4}),
+                "lowlight": (0.40, {"shake": 1.0})}
+COMBO_ANGLE_G = (20.0, 55.0)    # 0 = main cause only, 90 = second only
+SMEAR_COMBO_FRAC = (0.25, 0.55)  # smear / lowlight: the optical second cause at this share of its band value
+SIZE_KEY = {"defocus": "r", "gaussian": "sigma", "motion": "len", "shake": "len"}
 # Wrong focus point: L1-, L1 = OK, L2, L3 = NOK.
 FOCUS_LEVELS = [("L1-", {"r": (0.0036, 0.0044)}), ("L1", {"r": (0.0054, 0.0059)}),
                 ("L2", {"r": (0.0090, 0.0110)}), ("L3", {"r": (0.0135, 0.0165)})]
@@ -97,8 +139,16 @@ def level_class(level):
 # that the model never saw: 'focus' (wrong focus point) is replaced by 'region' (local_blur.py: blur on text clusters
 # / card halves), defocus 35 -> 20. 2026-12-01 (2): region 35, motion 8, shake 7, lowlight 6 (its noise is far above
 # real cards, kept small until fixed).
-BUILD_MIX = {"defocus": 0.20, "region": 0.35, "gaussian": 0.11, "motion": 0.08, "shake": 0.07,
-             "lowlight": 0.06, "lowres": 0.07, "zoom": 0.06}
+# 2026-12-02 (333 production cards: 160 FA 'mo va doc kho', 100 'rat mo' missed, 43 caught): the caught ones are the
+# uniform blurs the synthetic set already had; 76% of the missed 'rat mo' keep their strong edges sharp and lose only
+# faint detail -> new 'smear' 20%; lowlight v2 10%; region 35 -> 24; gaussian 11 -> 6 (a defocus variant);
+# lowres 7 -> 4 and zoom 6 -> 4 (never seen on real cards); defocus 20 -> 18; combos in GLOBAL_COMBO.
+BUILD_MIX = {"smear": 0.20, "region": 0.24, "defocus": 0.18, "lowlight": 0.10, "motion": 0.07, "shake": 0.07,
+             "gaussian": 0.06, "lowres": 0.04, "zoom": 0.04,
+             # 'benign' (local_blur.BENIGN): one soft area on the stamp / signature / fingerprints (back) or the
+             # national header + title (front), personal text only reached by a capped gradient -> OK (production
+             # false rejects). OK bucket only, so its weight is a share of L1: 0.12 of 1.12 ~ 11% of L1 ~ 3% of all.
+             "benign": 0.12}
 # Wrong focus on a tilted card. The card is a plane, so points at equal depth lie on a LINE: the sharp zone is a
 # band through the focus point, and defocus grows with the distance from that band along the tilt direction.
 # Every image draws its own configuration (nothing fixed):
@@ -124,7 +174,15 @@ REGION_KEYS = {"heavy_factor": "HEAVY_FACTOR", "spread": "REGION_SPREAD", "base"
                "wobble": "REGION_WOBBLE", "core_var": "REGION_CORE_VAR", "jitter": "REGION_JITTER",
                "area": "REGION_AREA", "half_share": "REGION_HALF_SHARE", "base_contrast": "REGION_BASE_CONTRAST",
                "contrast_share": "REGION_CONTRAST_SHARE", "tilt": "REGION_TILT", "max": "REGION_MAX",
-               "combo_prob": "COMBO_PROB", "combo_kinds": "COMBO_KINDS", "combo_angle": "COMBO_ANGLE"}
+               "combo_prob": "COMBO_PROB", "combo_kinds": "COMBO_KINDS", "combo_angle": "COMBO_ANGLE",
+               "benign_r": "BENIGN_R", "benign_rest": "BENIGN_REST", "benign_spread": "BENIGN_SPREAD",
+               "benign_shake_prob": "BENIGN_SHAKE_PROB", "benign_shake_frac": "BENIGN_SHAKE_FRAC",
+               "benign_jitter": "BENIGN_JITTER", "benign_area": "BENIGN_AREA", "small_cap": "SMALL_CAP",
+               "mrz_cap": "MRZ_CAP", "qr_cap": "QR_CAP", "qr_touch": "QR_TOUCH", "protect_fade": "PROTECT_FADE"}
+# card-mode combos and the smear / lowlight extras (globals of this module)
+CARD_KEYS = {"wash_prob": "WASH_PROB", "lowlight_cast": "LOWLIGHT_CAST", "lowlight_auto": "LOWLIGHT_AUTO",
+             "lowlight_auto_gain": "LOWLIGHT_AUTO_GAIN", "combo": "GLOBAL_COMBO",
+             "combo_angle": "COMBO_ANGLE_G", "smear_combo_frac": "SMEAR_COMBO_FRAC"}
 
 
 def current_config():
@@ -139,7 +197,11 @@ def current_config():
                       for k, g in FOCUS_KEYS.items()},
             "region_levels": {k: list(v) for k, v in lb.REGION_LEVELS.items()},
             "region": {k: (list(getattr(lb, g)) if isinstance(getattr(lb, g), tuple) else getattr(lb, g))
-                       for k, g in REGION_KEYS.items()}}
+                       for k, g in REGION_KEYS.items()},
+            "card": {"wash_prob": WASH_PROB, "lowlight_cast": list(LOWLIGHT_CAST), "lowlight_auto": LOWLIGHT_AUTO,
+                     "lowlight_auto_gain": list(LOWLIGHT_AUTO_GAIN),
+                     "combo": {k: [p, dict(w)] for k, (p, w) in GLOBAL_COMBO.items()},
+                     "combo_angle": list(COMBO_ANGLE_G), "smear_combo_frac": list(SMEAR_COMBO_FRAC)}}
 
 
 def dump_config(cfg=None):
@@ -160,7 +222,7 @@ def apply_config(cfg):
     if cfg.get("focus_levels"):
         FOCUS_LEVELS[:] = lv(cfg["focus_levels"])
     if cfg.get("mix"):
-        unknown = set(cfg["mix"]) - set(CARD_LEVELS) - {"focus", "region"}
+        unknown = set(cfg["mix"]) - set(CARD_LEVELS) - {"focus", "region", "benign"}
         if unknown:
             raise ValueError("mix: unknown blur type(s) %s" % sorted(unknown))
         BUILD_MIX.clear()
@@ -185,6 +247,17 @@ def apply_config(cfg):
         if k not in REGION_KEYS:
             raise ValueError("region: unknown key %s (use %s)" % (k, ", ".join(REGION_KEYS)))
         setattr(lb, REGION_KEYS[k], tuple(v) if isinstance(v, list) else v)
+    for k, v in (cfg.get("card") or {}).items():
+        if k not in CARD_KEYS:
+            raise ValueError("card: unknown key %s (use %s)" % (k, ", ".join(CARD_KEYS)))
+        if k == "combo":
+            unknown = set(v) - set(CARD_LEVELS)
+            if unknown:
+                raise ValueError("card.combo: unknown blur type(s) %s" % sorted(unknown))
+            GLOBAL_COMBO.clear()
+            GLOBAL_COMBO.update({m: (float(p), {s: float(x) for s, x in w.items()}) for m, (p, w) in v.items()})
+        else:
+            globals()[CARD_KEYS[k]] = tuple(v) if isinstance(v, list) else v
 
 
 def parse_pairs(text):
@@ -308,12 +381,91 @@ def apply_blur(kind, img, v, cw, shared):
             A.ImageCompression(quality_range=(q, q), p=1.0),
         ])
         return t(image=img)["image"], {"scale": round(s, 3), "card_width_after_px": round(s * cw), "jpeg_q": q}
+    if kind == "smear":
+        rng = np.random.default_rng(shared["seed"] + 7)
+        x = img.astype(np.float32)
+        wash = float(v["wash"]) if rng.uniform() < WASH_PROB else 0.0
+        if wash > 0:                                   # veiling glare / over-exposure: optics, before the sensor
+            x = x * (1 - wash) + 255.0 * wash
+        x = cv2.filter2D(x, -1, disc_kernel(v["pre"] * cw))
+        x = optical_second(x, shared, cw)
+        out, prm = noise_reduce(x, v, cw, rng)
+        return out, {"wash": round(wash, 3), "pre_px": round(v["pre"] * cw, 2), **prm, **shared.get("second_prm", {})}
     if kind == "lowlight":
-        L, n = max(1.5, v["len"] * cw), v["noise"]
-        out = cv2.filter2D(img, -1, line_kernel(L, shared["angle"]))
-        out = A.GaussNoise(var_limit=(n * n, n * n), per_channel=False, p=1.0)(image=out)["image"]
-        return out, {"length_px": round(L, 1), "angle_deg": round(shared["angle"], 1), "noise_sigma": round(n, 2)}
+        rng = np.random.default_rng(shared["seed"] + 11)
+        x = cv2.filter2D(img.astype(np.float32), -1, disc_kernel(v.get("pre", 0.0) * cw))   # wide aperture / long
+        x = optical_second(x, shared, cw) * float(v["exp"])                                    # exposure; less light
+        gain = 1.0
+        if rng.uniform() < LOWLIGHT_AUTO:              # auto exposure: digital gain before the noise reduction
+            gain = float(rng.uniform(*LOWLIGHT_AUTO_GAIN)) / float(v["exp"])
+        out, prm = noise_reduce(x, v, cw, rng, gain)
+        m = rng.uniform(*LOWLIGHT_CAST)                # colour cast of the dim light / white balance
+        gains = np.clip(1 + rng.uniform(-m, m, 3), 0.7, 1.3)
+        out = np.clip(out.astype(np.float32) * gains[None, None, :], 0, 255).astype(np.uint8)
+        return out, {"exposure": round(float(v["exp"]), 3), "pre_px": round(v.get("pre", 0.0) * cw, 2),
+                     "auto_gain": round(gain, 3), **prm, "cast_gains": [round(float(g), 3) for g in gains],
+                     **shared.get("second_prm", {})}
     raise ValueError(kind)
+
+
+def noise_reduce(x, v, cw, rng, gain=1.0):
+    """Sensor noise (luma + weaker chroma), optional digital gain (noise amplified with the signal), then the phone's
+    edge-preserving noise reduction (bilateral, `it` passes): edges with more contrast than ~2 sc (after the gain)
+    survive, fainter detail is smoothed away. x: float RGB -> uint8."""
+    n = float(v["noise"])
+    x = (x + rng.normal(0, n, x.shape[:2])[..., None] + rng.normal(0, 0.4 * n, x.shape)) * gain
+    out = np.clip(x, 0, 255).astype(np.uint8)
+    ss = max(0.6, v["ss"] * cw)
+    it = int(round(v["it"]))
+    for _ in range(it):
+        out = cv2.bilateralFilter(out, 0, float(v["sc"]), ss)
+    return out, {"noise_sigma": round(n, 2), "nr_sigma_color": round(float(v["sc"]), 1), "nr_sigma_space_px": round(ss, 2),
+                 "nr_passes": it}
+
+
+def optical_second(x, shared, cw):
+    """smear / lowlight combo: the light optical blur (shared['second']) applied before the noise reduction."""
+    s = shared.get("second")
+    if not s:
+        return x
+    out, prm = apply_blur(s["kind"], np.clip(x, 0, 255).astype(np.uint8), s["v"], cw, shared)
+    shared["second_prm"] = {"second": s["kind"], "second_frac": round(s["frac"], 3), **{"second_" + k: p for k, p in prm.items()}}
+    return out.astype(np.float32)
+
+
+def pick_combo(kind, rng):
+    """None, or (second kind, angle in degrees) drawn from GLOBAL_COMBO."""
+    p, w = GLOBAL_COMBO.get(kind, (0.0, {}))
+    if not w or rng.uniform() >= p:
+        return None
+    names = sorted(w)
+    pr = np.array([w[k] for k in names], float)
+    return names[int(rng.choice(len(names), p=pr / pr.sum()))], float(rng.uniform(*COMBO_ANGLE_G))
+
+
+def blur_card(kind, img, level, t, cw, shared, combo=None):
+    """Card-mode blur of `kind` at `level` / band position t, with an optional second cause combo = (kind2, angle):
+    linear blurs split the severity in quadrature (main x cos a, second x sin a, same level and t); smear / lowlight
+    keep their strength and get the second as a light optical blur (SMEAR_COMBO_FRAC of its band value) before the
+    noise reduction. -> (image, params)."""
+    v = draw(dict(CARD_LEVELS[kind])[level], t)
+    shared.pop("second", None)
+    shared.pop("second_prm", None)
+    if not combo:
+        return apply_blur(kind, img, v, cw, shared)
+    k2, ang = combo
+    v2 = draw(dict(CARD_LEVELS[k2])[level], t)
+    key2 = SIZE_KEY[k2]
+    if kind in ("smear", "lowlight"):
+        lo, hi = SMEAR_COMBO_FRAC
+        frac = lo + (hi - lo) * (ang - COMBO_ANGLE_G[0]) / max(COMBO_ANGLE_G[1] - COMBO_ANGLE_G[0], 1e-6)
+        shared["second"] = {"kind": k2, "v": {key2: v2[key2] * frac}, "frac": frac}
+        return apply_blur(kind, img, v, cw, shared)
+    c, s = np.cos(np.radians(ang)), np.sin(np.radians(ang))
+    key = SIZE_KEY[kind]
+    out, p1 = apply_blur(kind, img, {**v, key: v[key] * c}, cw, shared)
+    out, p2 = apply_blur(k2, out, {key2: v2[key2] * s}, cw, shared)
+    return out, {**p1, "second": k2, "combo_angle_deg": round(ang, 1), **{"second_" + k: p for k, p in p2.items()}}
 
 
 def region_blur(img, info, cfg, rng):
@@ -333,6 +485,25 @@ def region_blur(img, info, cfg, rng):
         shared = {"angle": float(rng.uniform(0, 180)), "seed": seed, "path": shake_path(np.random.default_rng(seed))}
         out, p2 = apply_blur(c["kind"], out, v, cw, shared)
         prm["combo"] = {"kind": c["kind"], "frac": round(c["frac"], 3), **p2}
+    return out, prm
+
+
+def benign_blur(img, info, cfg, rng):
+    """Benign local blur (local_blur.benign_config): defocus on the benign boxes only, personal text kept below L1,
+    then with BENIGN_SHAKE_PROB a light whole-card shake / motion (L1 band x BENIGN_SHAKE_FRAC). Always OK."""
+    _, cw, _ = card_geometry(info)
+    out, _ = lb.dof_blur(img, info, cfg)
+    prm = {"benign": cfg["region"], "r_frac": round(cfg["target"], 5), "r_px": round(cfg["target"] * cw, 2),
+           "rest_frac": round(cfg["r0"], 5), "spread": round(cfg["spread"], 3), "area": round(cfg["area"], 3),
+           "caps": [round(c, 5) for _, c in cfg["caps"]], "qr_touch": cfg.get("qr_touch"), "seed": cfg["seed"]}
+    if rng.uniform() < lb.BENIGN_SHAKE_PROB:
+        kind = "shake" if rng.uniform() < 0.6 else "motion"
+        v = draw(dict(CARD_LEVELS[kind])["L1"], float(rng.uniform()))
+        v = {"len": v["len"] * float(rng.uniform(*lb.BENIGN_SHAKE_FRAC))}
+        seed = int(rng.integers(1 << 30))
+        shared = {"angle": float(rng.uniform(0, 180)), "seed": seed, "path": shake_path(np.random.default_rng(seed))}
+        out, p2 = apply_blur(kind, out, v, cw, shared)
+        prm["combo"] = {"kind": kind, **p2}
     return out, prm
 
 
