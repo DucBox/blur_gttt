@@ -144,11 +144,12 @@ def level_class(level):
 # faint detail -> new 'smear' 20%; lowlight v2 10%; region 35 -> 24; gaussian 11 -> 6 (a defocus variant);
 # lowres 7 -> 4 and zoom 6 -> 4 (never seen on real cards); defocus 20 -> 18; combos in GLOBAL_COMBO.
 BUILD_MIX = {"smear": 0.20, "region": 0.24, "defocus": 0.18, "lowlight": 0.10, "motion": 0.07, "shake": 0.07,
-             "gaussian": 0.06, "lowres": 0.04, "zoom": 0.04,
-             # 'benign' (local_blur.BENIGN): one soft area on the stamp / signature / fingerprints (back) or the
-             # national header + title (front), personal text only reached by a capped gradient -> OK (production
-             # false rejects). OK bucket only, so its weight is a share of L1: 0.12 of 1.12 ~ 11% of L1 ~ 3% of all.
-             "benign": 0.12}
+             "gaussian": 0.06, "lowres": 0.04, "zoom": 0.04}
+# 'benign' (local_blur.BENIGN, off by default since 2026-12-03): one soft area on the stamp / signature / fingerprints
+# (back) or the national header + title (front), personal text only reached by a capped gradient -> OK (production
+# false rejects). OK bucket only, so its weight is a share of L1. --mix replaces the whole mix, so turn it on with the
+# full list: --mix smear=0.20,region=0.24,defocus=0.18,lowlight=0.10,motion=0.07,shake=0.07,gaussian=0.06,
+# lowres=0.04,zoom=0.04,benign=0.12  (0.12 of 1.12 ~ 11% of L1 ~ 3% of all).
 # Wrong focus on a tilted card. The card is a plane, so points at equal depth lie on a LINE: the sharp zone is a
 # band through the focus point, and defocus grows with the distance from that band along the tilt direction.
 # Every image draws its own configuration (nothing fixed):

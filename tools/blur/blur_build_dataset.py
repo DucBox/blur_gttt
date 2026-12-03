@@ -8,7 +8,8 @@ Every input image is used exactly once, in one bucket (share of the whole set, B
     L3     ONE augmentation inside an L3 band             -> NOK   15 %  (very blurry = easy, kept smaller)
 The split is exact per document type (CC / CCCD x front / back). The blur cause follows BUILD_MIX (smear 20,
 regional 24, defocus 18, low light 10, motion 7, shake 7, gaussian 6, low resolution 4, zoom 4 %), over L1 and over
-L2 + L3 separately, so the cause never predicts the label, except 'benign' (weight 12, OK bucket only): one soft
+L2 + L3 separately, so the cause never predicts the label. Optional, off by default: 'benign' (add benign=0.12 to a full
+--mix list, OK bucket only): one soft
 area on the stamp / signature / left fingerprint or both fingerprints (CCCD back) or the national header + title
 (fronts), heavy in its core, with a gradient that reaches the personal text only capped (small text <= ~L1 min,
 MRZ <= ~1.2 x L1 max, QR sharp or lightly touched): local_blur.BENIGN, label OK. Card-mode causes may carry a second, lighter cause

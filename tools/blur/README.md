@@ -120,7 +120,9 @@ L3 để ít hơn L2 vì ảnh rất mờ, model dễ nhận ra; phần lớn NO
 |---|---|---|---|---|---|---|---|---|
 | 20% | 24% | 18% | 10% | 7% | 7% | 6% | 4% | 4% |
 
-Ngoài ra còn **`benign`** (trọng số 12, **chỉ vào nhóm OK**, khoảng 11% của L1, khoảng 3% toàn tập). Đây là các ảnh production bị báo nhầm NOK: có **một vùng mờ liền**, lõi rất mờ, gradient dài, mép lượn sóng. Vùng này dịch ±4% và co giãn ×0,7–1,3 ở mỗi ảnh, còn chữ thông tin vẫn đọc được:
+**`benign` mặc định TẮT** (từ 2026-12-03, không có trong `BUILD_MIX`); bật lại bằng `--mix` với đủ danh sách (`--mix` thay toàn bộ tỷ lệ):
+`--mix smear=0.20,region=0.24,defocus=0.18,lowlight=0.10,motion=0.07,shake=0.07,gaussian=0.06,lowres=0.04,zoom=0.04,benign=0.12`
+(trọng số 12, **chỉ vào nhóm OK**, khoảng 11% của L1, khoảng 3% toàn tập). Đây là các ảnh production bị báo nhầm NOK: có **một vùng mờ liền**, lõi rất mờ, gradient dài, mép lượn sóng. Vùng này dịch ±4% và co giãn ×0,7–1,3 ở mỗi ảnh, còn chữ thông tin vẫn đọc được:
 
 | Kịch bản (`local_blur.BENIGN`) | Vùng mờ chính |
 |---|---|
