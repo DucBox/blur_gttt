@@ -18,12 +18,17 @@ Stages (build,cut by default, or a subset with --stages on an existing --version
     cut     same code as production (prod.cut_card: warp to card_size + rotate), in parallel
             -> <work>/cards/<class>/<DOC>/<stem>.png (lossless), OK -> data.classes[0], NOK -> data.classes[1].
             The OCR json is the one of the SOURCE photo (blurring does not move the card).
+    real    real labelled raw photos (config data.real.labels + data.real.ocr_root) -> production card cut into
+            data.real.cards (<same path>.png + labels.csv + cut_log.csv; prepare_real.py). Shared by every version,
+            not inside vN; cards already cut are reused, so re-running it is cheap. Skipped when ocr_root is null.
     split   (optional) split.py with split.src = <work>/cards and split.meta = <work>/raw/manifest.csv
             -> <work>/split/{train,val}/<class>/<DOC>/..., split.csv, split_report.txt
 
 Usage:
     python build_data.py --in-dir data/sharp_all --ocr-root data/export_4788/ocr --out-root data/blur_data \\
         --config configs/blur_576x352.yaml                                   # -> data/blur_data/v<next>/cards
+    # only (re)cut the real set:
+    python build_data.py --out-root data/blur_data --config configs/blur_576x352.yaml --stages real
 Then:  python train.py --config configs/blur_576x352.yaml --set data.root=data/blur_data/v3/cards
 """
 
@@ -46,8 +51,8 @@ from prod import cut_card
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE.parent / "blur" / "blur_build_dataset.py"
-STAGES = ("build", "cut", "split")
-DEFAULT_STAGES = ("build", "cut")              # val / test = real set, no synthetic split
+STAGES = ("build", "cut", "real", "split")
+DEFAULT_STAGES = ("build", "cut", "real")      # val / test = real set, no synthetic split
 
 try:
     from tqdm import tqdm
@@ -134,7 +139,8 @@ def main():
     ap.add_argument("--version", help="existing version to (re)run stages on, e.g. v2 (default: a new v<next> "
                                       "when build runs, else the latest)")
     ap.add_argument("--stages", default=",".join(DEFAULT_STAGES),
-                    help="comma list of build, cut, split (default build,cut: no split, val/test = real set)")
+                    help="comma list of build, cut, real, split (default build,cut,real: no split, "
+                         "val/test = real set)")
     ap.add_argument("--blur-config", type=Path, help="JSON overriding blur shares / mix / levels (blur_build_dataset)")
     ap.add_argument("--shares", help="e.g. orig=0.15,L1=0.30,L2=0.40,L3=0.15 (blur_build_dataset)")
     ap.add_argument("--mix", help="e.g. defocus=0.2,region=0.35,... (blur_build_dataset)")
@@ -154,6 +160,17 @@ def main():
     workers = a.workers or max(1, (os.cpu_count() or 2) - 1)
     cfg = load_config(a.config, a.set)                  # fail early on a bad config
     classes = list(cfg["data"]["classes"])
+    rc = cfg["data"].get("real") or {}
+    if "real" in stages:
+        if rc.get("ocr_root"):
+            from prepare_real import prepare
+            print(f"\n[real] {rc['labels']} + OCR {rc['ocr_root']} -> {rc['cards']}", flush=True)
+            prepare(rc["labels"], rc["ocr_root"], rc["cards"], workers, a.overwrite)
+        else:
+            print("[real] data.real.ocr_root is null: real set already cut, nothing to do")
+        stages = [s for s in stages if s != "real"]
+        if not stages:
+            return
     a.out_root.mkdir(parents=True, exist_ok=True)
     have = sorted((int(d.name[1:]) for d in a.out_root.iterdir() if d.is_dir() and d.name[:1] == "v"
                    and d.name[1:].isdigit()))
@@ -178,7 +195,7 @@ def main():
                                 text=True).stdout.strip()
     except OSError:
         commit = ""
-    runs.append({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "stages": stages, "git": commit,
+    runs.append({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "stages": stages + ["real"] * ("real" in a.stages), "git": commit,
                  "argv": sys.argv, "in_dir": str(a.in_dir or ""), "ocr_root": str(a.ocr_root or ""),
                  "config": str(a.config), "set": sets, "seed": a.seed, "shares": a.shares, "mix": a.mix,
                  "blur_config": str(a.blur_config or "")})

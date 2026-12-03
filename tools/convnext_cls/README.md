@@ -47,15 +47,18 @@ Options: `--shares`, `--mix`, `--blur-config` (blur build), `--seed`, `--workers
 blurred raw photos after the cut, keep `manifest.csv`). Logs: `vN/raw/manifest.csv`, `vN/cards/cut_card_log.csv`.
 `--stages build,cut,split` still makes the old synthetic train/val split (section 3).
 
-## 2b. Real val / test set: prepare_real.py (once)
+## 2b. Real train / val / test set (raw photos + OCR): build_data.py stage `real`
+Config `data.real`: `labels` = `real_dataset/labels.csv` (raw photos), `ocr_root` = `test_dataset/ocr`
+(`pair_100000_2_back.jpg` → `pair_100000/2_back.jpg.json`), `cards` = output folder. build_data.py (default
+stages `build,cut,real`) cuts every photo like production (`prod.cut_card`: warp + rotate) into
+`real_cards/<same path>.png` + `real_cards/labels.csv` (same columns + `source`), shared by all versions; cards
+already cut are reused. Photos production would reject (no OCR json, card too small, ...) are in
+`real_cards/cut_log.csv` and left out. train.py reads `real_cards/labels.csv`. Only the real set:
 ```bash
-python prepare_real.py --labels build_blur_dataset/real_dataset/labels.csv \
-    --ocr-root data/export_4788/ocr --out build_blur_dataset/real_cards
+python build_data.py --out-root data/blur_data --config configs/blur_576x352.yaml --stages real
 ```
-Cuts every photo like production into `real_cards/<same path>.png` and writes `real_cards/labels.csv` (same
-columns + `source`). Photos production would reject are in `real_cards/cut_log.csv` and left out. If the real
-images are already cards, skip this and point `data.real.labels` at the original `labels.csv` (train.py warns when
-the images do not have a card's ~1.58 aspect ratio).
+`ocr_root: null` = `labels` already points at cards (train.py warns when the images do not have a card's ~1.58
+aspect ratio).
 
 ## 2. Cut the cards
 Images: raw photos (not warped), names containing `pair_<id>_<side>` (a prefix such as `CCCD_FRONT_CHIP__` or a
@@ -81,14 +84,13 @@ Read `split_report.txt` (flags strata missing from val or far off target); `spli
 
 ## 4. Train
 ```bash
-python train.py --config configs/blur_576x352.yaml --set data.root=data/blur_data/v3/cards \
-    data.real.labels=build_blur_dataset/real_cards/labels.csv
+python train.py --config configs/blur_576x352.yaml --set data.root=data/blur_data/v3/cards
 # only the hard real images in train, 3x weight; or no synthetic at all:
 python train.py --config configs/blur_576x352.yaml --set data.real.train_variant=hard data.real.train_repeat=3
 python train.py --config configs/blur_576x352.yaml --set data.real.synthetic=false
 ```
 - `data.root` = synthetic cards `<root>/<class>/<DOC>/*.png` (a split.py folder also works: its `train/` only).
-- `data.real`: `labels`, `synthetic` (use the synthetic cards), `train_variant` / `train_repeat` (real images in
+- `data.real`: `labels`, `ocr_root`, `cards` (section 2b), `synthetic` (use the synthetic cards), `train_variant` / `train_repeat` (real images in
   train), `val_variant` (model selection), `test_variant`, `test`. `labels: null` = old layout `<root>/{train,val}`.
 - `data.classes: [sharp, blur]`: blur must stay at index 1 (production reads `softmax[1]`).
 - The log must show `[weights] ...: N/N backbone tensors loaded`.

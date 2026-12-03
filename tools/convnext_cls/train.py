@@ -6,7 +6,9 @@ Data, with data.real.labels set (default):
             its train/ is used, its val/ ignored) + real train cards (data.real.train_variant)
     val   = real val cards (data.real.val_variant): model selection (best.pt = best val macro-F1)
     test  = real test cards: best.pt is scored on them once at the end (test_pred.csv, test_report.txt)
-    Real cards + metadata come from prepare_real.py (labels.csv: file, set, slug, doc, label, group, was_wrong).
+    Real set = raw photos + labels.csv (file, set, slug, doc, label, group, was_wrong) + OCR export, cut like
+    production by build_data.py (stage real) into data.real.cards; train.py reads <data.real.cards>/labels.csv.
+    With data.real.ocr_root null, data.real.labels must already point at cards.
     Variants: merge = all 4 slugs (OK = ro_net + mo_doc_ro, NOK = mo_doc_kho + rat_mo), easy = ro_net + rat_mo,
     hard = mo_doc_ro + mo_doc_kho, none = no real image.
 With data.real.labels null (old layout, split.py): <data.root>/train/<class>/** and <data.root>/val/<class>/**.
@@ -273,6 +275,12 @@ def main():
     if rc.get("labels"):
         if n_cls != 2:
             raise SystemExit("the real set is OK / NOK: data.classes must have 2 classes")
+        if rc.get("ocr_root"):               # raw photos: cut by build_data.py (stage real) into real.cards
+            cut = Path(rc["cards"]) / "labels.csv"
+            if not cut.exists():
+                raise SystemExit(f"{cut} missing: cut the real set first with "
+                                 f"python build_data.py --config <this config> --stages real")
+            rc = dict(rc, labels=str(cut))
         syn = synthetic_items(root, classes) if rc.get("synthetic", True) else []
         real_tr, _ = real_items(rc["labels"], "train", rc.get("train_variant", "merge"), classes)
         val_items, val_meta = real_items(rc["labels"], "val", rc.get("val_variant", "merge"), classes)

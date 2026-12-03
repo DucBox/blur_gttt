@@ -8,12 +8,15 @@ Output: <out>/<same relative path>.png (lossless card, cut exactly like producti
 columns (`file` now points at the card, `source` = original photo). Photos production would reject (no OCR json,
 no card, card too small) are listed in <out>/cut_log.csv and left out of labels.csv.
 
-train.py then reads data.real.labels = <out>/labels.csv. If the real images are already cards, skip this script
-and point data.real.labels at the original labels.csv.
+OCR lookup (common.find_ocr_json): pair_100000_2_back.jpg -> <ocr>/pair_100000/2_back.jpg.json,
+pair_45326_1_t6r2a1x8g1x1x5n9.jpg -> <ocr>/pair_45326/1_t6r2a1x8g1x1x5n9.jpg.json.
+
+build_data.py runs this as its `real` stage (config data.real.labels / ocr_root -> data.real.cards); this script
+is the same cut by hand. Cards already in --out are kept unless --overwrite.
 
 Usage:
     python prepare_real.py --labels build_blur_dataset/real_dataset/labels.csv \\
-        --ocr-root data/export_4788/ocr --out build_blur_dataset/real_cards
+        --ocr-root build_blur_dataset/test_dataset/ocr --out build_blur_dataset/real_cards
 """
 
 import argparse
@@ -40,26 +43,34 @@ def main():
     ap.add_argument("--workers", type=int, default=0, help="processes (default: cores - 1)")
     ap.add_argument("--overwrite", action="store_true", help="re-cut cards that already exist")
     a = ap.parse_args()
+    prepare(a.labels, a.ocr_root, a.out, a.workers, a.overwrite)
 
-    src_root = a.labels.resolve().parent
-    out = a.out.resolve()
+
+def prepare(labels, ocr_root, out, workers=0, overwrite=False):
+    """Cut every photo of `labels` into <out>/<same path>.png (cards already there are kept unless overwrite).
+    Returns the path of <out>/labels.csv (rows of the cut cards only)."""
+    labels, ocr_root = Path(labels), Path(ocr_root)
+    src_root = labels.resolve().parent
+    out = Path(out).resolve()
     if out == src_root:
-        ap.error("--out must differ from the labels.csv folder")
-    with open(a.labels, newline="", encoding="utf-8-sig") as f:
+        raise SystemExit("the cards folder must differ from the labels.csv folder")
+    if not ocr_root.is_dir():
+        raise SystemExit(f"OCR folder not found: {ocr_root}")
+    with open(labels, newline="", encoding="utf-8-sig") as f:
         rows = list(csv.DictReader(f))
     if not rows or "file" not in rows[0]:
-        raise SystemExit(f"{a.labels}: no rows or no `file` column")
+        raise SystemExit(f"{labels}: no rows or no `file` column")
 
     jobs, done = [], {}
     for r in rows:
         img = src_root / r["file"]
         dst = out / Path(r["file"]).with_suffix(".png")
-        if dst.exists() and not a.overwrite:
+        if dst.exists() and not overwrite:
             done[str(img)] = (str(img), str(dst), "ok", "", "", "")
         else:
-            jobs.append((str(img), str(img), str(dst), str(a.ocr_root)))
+            jobs.append((str(img), str(img), str(dst), str(ocr_root)))
     out.mkdir(parents=True, exist_ok=True)
-    workers = a.workers or max(1, (os.cpu_count() or 2) - 1)
+    workers = workers or max(1, (os.cpu_count() or 2) - 1)
     res = dict(done)
     if jobs:
         with Pool(workers, initializer=_init) as pool:
@@ -85,10 +96,10 @@ def main():
         w.writeheader()
         w.writerows(kept)
 
-    print(f"[real] {len(rows)} photos -> {len(kept)} cards in {out}")
+    print(f"[real] {len(rows)} photos -> {len(kept)} cards in {out} ({len(done)} already cut, {len(jobs)} cut now)")
     for s in sorted({k[0] for k in stats}):
         print(f"  {s or '-':6s} " + ", ".join(f"{st}={n}" for (ss, st), n in sorted(stats.items()) if ss == s))
-    print(f"  labels: {out / 'labels.csv'}   (train.py: --set data.real.labels={out / 'labels.csv'})")
+    return out / "labels.csv"
 
 
 if __name__ == "__main__":
